@@ -1092,13 +1092,19 @@ createApp({
 
     restoreChoice(plan, optIn) {
       // With no new files the restore is the whole point of the confirmation,
-      // so it always runs; alongside new files it is an explicit opt-in.
-      return plan.new_files ? !!optIn : true;
+      // so it runs whenever there are candidates; alongside new files it is
+      // an explicit opt-in.
+      return plan.new_files ? !!optIn : !!plan.restore_candidates;
     },
 
     importMessage(data) {
-      if (!data.invoices_imported && data.restored) {
-        let restored = `已恢复 ${data.restored} 条已删除/已归档记录到发票池。`;
+      if (
+        !data.invoices_imported &&
+        (data.restored || data.restore_failed || data.cancelled)
+      ) {
+        let restored = data.restored
+          ? `已恢复 ${data.restored} 条已删除/已归档记录到发票池。`
+          : '';
         if (data.restore_failed) {
           restored += `有 ${data.restore_failed} 条未能恢复，可重新导入再试。`;
         }
@@ -1109,7 +1115,10 @@ createApp({
           restored += `仍有 ${data.reparse_failed} 张未识别，可在顶部提示条重试。`;
         }
         if (data.cancelled) {
-          restored += '已提前停止补识别。';
+          restored +=
+            data.reparsed || data.reparse_failed
+              ? '已提前停止补识别。'
+              : '已取消，恢复未执行。';
         }
         return restored;
       }

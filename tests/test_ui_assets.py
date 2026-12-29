@@ -318,6 +318,8 @@ def test_import_message_covers_restore_outcomes() -> None:
         {"invoices_imported": 0, "restored": 1, "reparse_failed": 0},
         {"invoices_imported": 0, "restored": 0},
         {"invoices_imported": 1, "restored": 2, "restore_failed": 1},
+        {"invoices_imported": 0, "restored": 0, "restore_failed": 2},
+        {"invoices_imported": 0, "restored": 0, "cancelled": True},
     ]
     messages = _run_node(
         f"function {method}\n"
@@ -335,6 +337,11 @@ def test_import_message_covers_restore_outcomes() -> None:
     assert messages[4].startswith("导入完成：新增 0 张")
     assert "已恢复" not in messages[4]
     assert "有 1 条未能恢复" in messages[5]
+    # A restore-only run where every restore failed must not claim success.
+    assert "导入完成" not in messages[6]
+    assert "有 2 条未能恢复" in messages[6]
+    assert "导入完成" not in messages[7]
+    assert messages[7] == "已取消，恢复未执行。"
 
 
 def test_import_confirmation_gating_covers_restore() -> None:
@@ -356,14 +363,84 @@ def test_import_confirmation_gating_covers_restore() -> None:
         "    restoreChoice(plans[3], false),\n"
         "    restoreChoice(plans[3], true),\n"
         "    restoreChoice(plans[1], false),\n"
+        "    restoreChoice(plans[2], false),\n"
         "  ],\n"
         "}));\n"
     )
     # A restore-only folder is no longer refused; a truly empty one still is.
     assert result["work"] == [True, False, True, True]
-    # No new files: the restore is the whole action. With new files it only
-    # happens when the opt-in checkbox was ticked.
-    assert result["choices"] == [True, False, True, True]
+    # No new files with restore candidates: the restore is the whole action.
+    # With new files it only happens when the opt-in checkbox was ticked, and
+    # a plan without restore candidates never sends restore=True.
+    assert result["choices"] == [True, False, True, False, False]
+
+
+def test_confirm_import_sends_the_restore_choice_to_the_bridge() -> None:
+    script = (UI / "app.js").read_text(encoding="utf-8")
+    confirm = _extract_method(script, "async confirmImport()")
+    confirm_fn = "async function " + confirm.lstrip().replace("async ", "", 1)
+    choice = _extract_method(script, "restoreChoice(plan, optIn)")
+    calls = _run_node(
+        f"function {choice}\n{confirm_fn}\n"
+        "(async () => {\n"
+        "  const calls = [];\n"
+        "  const base = {\n"
+        "    restoreChoice,\n"
+        "    notify() {}, importMessage: () => '', showImportModal: true, busy: '',\n"
+        "    importForm: {path: 'p', label: 'l'},\n"
+        "    async runImport(...args) {\n"
+        "      calls.push(args);\n"
+        "      return {invoices_imported: 0, restored: 1};\n"
+        "    },\n"
+        "  };\n"
+        "  const plans = [\n"
+        "    {token: 't0', new_files: 0, restore_candidates: 1},\n"
+        "    {token: 't1', new_files: 2, restore_candidates: 3},\n"
+        "  ];\n"
+        "  await confirmImport.call({...base, importPlan: plans[0], importRestore: false});\n"
+        "  await confirmImport.call({...base, importPlan: plans[1], importRestore: false});\n"
+        "  await confirmImport.call({...base, importPlan: plans[1], importRestore: true});\n"
+        "  console.log(JSON.stringify(calls));\n"
+        "})();\n"
+    )
+    assert calls == [
+        ["p", "l", "t0", True],
+        ["p", "l", "t1", False],
+        ["p", "l", "t1", True],
+    ]
+
+
+def test_run_import_job_normalizes_the_restore_flag() -> None:
+    script = (UI / "app.js").read_text(encoding="utf-8")
+    job = _extract_method(script, "async runImportJob(path, label, token, restore)")
+    job_fn = "async function " + job.lstrip().replace("async ", "", 1)
+    flags = _run_node(
+        "globalThis.window = { setTimeout: (fn) => setTimeout(fn, 0) };\n"
+        f"{job_fn}\n"
+        "(async () => {\n"
+        "  const starts = [];\n"
+        "  const makeJob = () => ({\n"
+        "    importProgress: {},\n"
+        "    async call(...args) {\n"
+        "      starts.push(args);\n"
+        "      return {job_id: 'j', total: 0};\n"
+        "    },\n"
+        "    async silentCall() {\n"
+        "      return {status: 'done', summary: {restored: 1}};\n"
+        "    },\n"
+        "  });\n"
+        "  for (const flag of ['yes', undefined, true]) {\n"
+        "    await runImportJob.call(makeJob(), 'p', 'l', 't', flag);\n"
+        "  }\n"
+        "  console.log(JSON.stringify(starts.map((args) => [args[0], args[4]])));\n"
+        "})();\n"
+    )
+    # The 4th argument reaches import_start as a real boolean, never 'yes'.
+    assert flags == [
+        ["import_start", True],
+        ["import_start", False],
+        ["import_start", True],
+    ]
 
 
 def test_report_header_fields_offer_remembered_values() -> None:

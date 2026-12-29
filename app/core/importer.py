@@ -292,6 +292,9 @@ def _restore_archived_duplicates(
             )
             continue
         except Exception as exc:  # noqa: BLE001 - keep the committed import reportable
+            # Never leave a half-applied transaction behind, and log only the
+            # type: invoice_id is an internal row id, never invoice data.
+            connection.rollback()
             print(
                 f"[importer] restore failed #{invoice_id}: {type(exc).__name__}",
                 file=sys.stderr,
