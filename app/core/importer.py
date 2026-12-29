@@ -283,8 +283,13 @@ def _restore_archived_duplicates(
         try:
             invoices.restore_invoice(connection, invoice_id)
         except invoices.InvoiceError as exc:
-            # changed since the preflight (already restored, re-linked, ...)
-            print(f"[importer] restore skipped #{invoice_id}: {exc}", file=sys.stderr)
+            # changed since the preflight (already restored, re-linked, ...);
+            # log the type only — messages could carry invoice data, and an
+            # ASCII line can never trip a GBK console's encoding.
+            print(
+                f"[importer] restore skipped #{invoice_id}: {type(exc).__name__}",
+                file=sys.stderr,
+            )
             continue
         except Exception as exc:  # noqa: BLE001 - keep the committed import reportable
             print(
