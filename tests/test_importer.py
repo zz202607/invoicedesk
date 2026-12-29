@@ -908,3 +908,15 @@ def test_restore_skips_rows_whose_hash_no_longer_matches(tmp_path: Path) -> None
         assert archived[ids["26502000000000000212"]] == ""
     finally:
         connection.close()
+
+
+def test_restore_candidate_lookup_chunks_large_folders(tmp_path: Path) -> None:
+    connection = db.connect(tmp_path / "invoices.db")
+    try:
+        # More hashes than one IN (...) list may bind: lookups must chunk
+        # instead of failing with "too many SQL variables".
+        hashes = {f"{index:064x}" for index in range(1200)}
+        assert importer._archived_duplicate_ids(connection, hashes) == []
+        assert importer._unrecognized_duplicate_ids(connection, hashes) == []
+    finally:
+        connection.close()

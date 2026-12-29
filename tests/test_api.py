@@ -1149,6 +1149,23 @@ def test_reimport_can_restore_deleted_records(api: Api, tmp_path: Path) -> None:
     assert api.list_conflicts()["data"]["archived"] == []
 
 
+def test_import_start_rejects_non_bool_restore_flag(api: Api, tmp_path: Path) -> None:
+    folder = tmp_path / "december"
+    folder.mkdir()
+    make_pdf(folder, full_digital_lines(), name="a.pdf")
+    for flag in ("yes", "false", 1, 0, ["true"]):
+        started = api.import_start(str(folder), "", "", flag)
+        assert started["ok"] is False, flag
+        assert "布尔" in started["error"]
+        assert "data" not in started
+    assert _invoice_count(tmp_path / "workbench.db") == 0
+
+    started = api.import_start(str(folder), "", "", False)
+    assert started["ok"] is True, started
+    state = _wait_import(api, started["data"]["job_id"])
+    assert state["status"] == "done", state
+
+
 def test_import_cancel_rolls_back_and_is_reported(
     api: Api, tmp_path: Path, monkeypatch
 ) -> None:

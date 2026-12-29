@@ -40,6 +40,8 @@ SKIP_DIRS = {
     LEGACY_DATA_SUBDIR,
 }
 HASH_CHUNK_SIZE = 1024 * 1024
+# Keep each ``IN (...)`` list well under SQLite's bound-variable cap.
+HASH_QUERY_CHUNK = 500
 CONFLICT_WARNING = "票号相同但开票日期/金额/销售方不一致,需人工核对"
 INCOMPLETE_WARNING = "关键字段缺失,无法确认是否重复,需人工核对"
 # A page with less extractable text than this is likely a scan or screenshot;
@@ -164,17 +166,19 @@ def _unrecognized_duplicate_ids(
     """Old unrecognized rows whose file is seen again in this import."""
     if not hashes:
         return []
-    values = tuple(hashes)
-    return [
-        row[0]
-        for row in connection.execute(
-            "SELECT id FROM invoices"
-            f" WHERE file_sha256 IN ({', '.join('?' for _ in values)})"
-            " AND invoice_type IN ('scanned', 'unknown', 'error')"
-            " AND archived_at = ''",
-            values,
+    rows: list[int] = []
+    for chunk in _hash_chunks(hashes):
+        rows.extend(
+            row[0]
+            for row in connection.execute(
+                "SELECT id FROM invoices"
+                f" WHERE file_sha256 IN ({', '.join('?' for _ in chunk)})"
+                " AND invoice_type IN ('scanned', 'unknown', 'error')"
+                " AND archived_at = ''",
+                chunk,
+            )
         )
-    ]
+    return sorted(rows)
 
 
 def _archived_duplicate_ids(
@@ -188,15 +192,26 @@ def _archived_duplicate_ids(
     """
     if not hashes:
         return []
-    values = tuple(hashes)
-    return [
-        row[0]
-        for row in connection.execute(
-            "SELECT id FROM invoices"
-            f" WHERE file_sha256 IN ({', '.join('?' for _ in values)})"
-            " AND archived_at <> '' ORDER BY id",
-            values,
+    rows: list[int] = []
+    for chunk in _hash_chunks(hashes):
+        rows.extend(
+            row[0]
+            for row in connection.execute(
+                "SELECT id FROM invoices"
+                f" WHERE file_sha256 IN ({', '.join('?' for _ in chunk)})"
+                " AND archived_at <> ''",
+                chunk,
+            )
         )
+    return sorted(rows)
+
+
+def _hash_chunks(hashes: set[str] | frozenset[str]) -> list[tuple[str, ...]]:
+    """Split hashes so ``IN (...)`` never exceeds SQLite's bound-variable cap."""
+    values = tuple(sorted(hashes))
+    return [
+        values[start : start + HASH_QUERY_CHUNK]
+        for start in range(0, len(values), HASH_QUERY_CHUNK)
     ]
 
 
