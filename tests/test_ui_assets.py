@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 UI = ROOT / "app" / "ui"
@@ -240,6 +245,20 @@ def test_import_modal_offers_recent_folders() -> None:
     assert "openImportModal" in script
 
 
+def _extract_method(script: str, signature: str) -> str:
+    """Return a method's exact source, balancing braces, for a node harness."""
+    start = script.index(signature)
+    depth = 0
+    for pos in range(script.index("{", start), len(script)):
+        if script[pos] == "{":
+            depth += 1
+        elif script[pos] == "}":
+            depth -= 1
+            if depth == 0:
+                return signature + script[script.index("{", start) : pos + 1]
+    raise AssertionError(f"unbalanced method: {signature}")
+
+
 def test_reimport_restores_deleted_records_from_the_confirmation() -> None:
     html = (UI / "index.html").read_text(encoding="utf-8")
     script = (UI / "app.js").read_text(encoding="utf-8")
@@ -251,9 +270,62 @@ def test_reimport_restores_deleted_records_from_the_confirmation() -> None:
     assert "importRestore" in script
     assert "已删除/已归档记录" in html
     assert "已恢复" in script
-    # The confirmation choice reaches the bridge as the 4th import_start arg.
-    assert "!!restore" in script
-    assert "plan.new_files ? this.importRestore : true" in script
+    # The opt-in checkbox resets whenever the plan is opened, submitted or
+    # cleared, so a previous tick can never leak into the next import.
+    assert "this.importRestore = false" in script
+
+
+def test_import_message_covers_restore_outcomes() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    script = (UI / "app.js").read_text(encoding="utf-8")
+    method = _extract_method(script, "importMessage(data)")
+    cases = [
+        {"invoices_imported": 0, "restored": 3},
+        {
+            "invoices_imported": 2,
+            "invoices_duplicate": 1,
+            "invoices_conflict": 0,
+            "needs_review": 1,
+            "amount": "10.00",
+            "restored": 4,
+        },
+        {
+            "invoices_imported": 0,
+            "restored": 3,
+            "reparsed": 2,
+            "reparse_failed": 1,
+            "cancelled": True,
+        },
+        {"invoices_imported": 0, "restored": 1, "reparse_failed": 0},
+        {"invoices_imported": 0, "restored": 0},
+        {"invoices_imported": 1, "restored": 2, "restore_failed": 1},
+    ]
+    program = (
+        f"function {method}\n"
+        f"const cases = {json.dumps(cases, ensure_ascii=False)};\n"
+        "console.log(JSON.stringify(cases.map((c) => importMessage(c))));\n"
+    )
+    completed = subprocess.run(
+        [node, "-e", program],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    messages = json.loads(completed.stdout)
+    assert messages[0] == "已恢复 3 条已删除/已归档记录到发票池。"
+    assert messages[1].startswith("导入完成：新增 2 张")
+    assert "已恢复已删除/已归档记录 4 条" in messages[1]
+    assert "已恢复 3 条" in messages[2]
+    assert "已自动补识别旧记录 2 张" in messages[2]
+    assert "仍有 1 张未识别" in messages[2]
+    assert "已提前停止补识别" in messages[2]
+    assert messages[3] == "已恢复 1 条已删除/已归档记录到发票池。"
+    assert messages[4].startswith("导入完成：新增 0 张")
+    assert "已恢复" not in messages[4]
+    assert "有 1 条未能恢复" in messages[5]
 
 
 def test_report_header_fields_offer_remembered_values() -> None:

@@ -1083,6 +1083,9 @@ createApp({
     importMessage(data) {
       if (!data.invoices_imported && data.restored) {
         let restored = `已恢复 ${data.restored} 条已删除/已归档记录到发票池。`;
+        if (data.restore_failed) {
+          restored += `有 ${data.restore_failed} 条未能恢复，可重新导入再试。`;
+        }
         if (data.reparsed) {
           restored += `已自动补识别旧记录 ${data.reparsed} 张。`;
         }
@@ -1100,6 +1103,9 @@ createApp({
         `待确认 ${data.needs_review}，合计 ¥${data.amount}。`;
       if (data.restored) {
         message += `已恢复已删除/已归档记录 ${data.restored} 条。`;
+      }
+      if (data.restore_failed) {
+        message += `有 ${data.restore_failed} 条未能恢复，可重新导入再试。`;
       }
       if (data.cancelled) {
         message += '已提前停止补识别。';

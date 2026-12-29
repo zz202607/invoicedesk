@@ -100,8 +100,10 @@ class ImportSummary:
     reparse_candidates: int = 0
     reparsed: int = 0
     reparse_failed: int = 0
-    # Deleted/archived rows brought back into the pool by this import.
+    # Deleted/archived rows brought back into the pool by this import, and
+    # rows whose restore raised unexpectedly (the import still committed).
     restored: int = 0
+    restore_failed: int = 0
     # The import itself committed, but the follow-up OCR retry was stopped
     # early. A cancel before the batch commits raises ImportCancelled instead.
     cancelled: bool = False
@@ -248,7 +250,7 @@ def _restore_archived_duplicates(
     connection: sqlite3.Connection,
     restore_ids: tuple[int, ...],
     hashes: set[str] | frozenset[str],
-) -> int:
+) -> tuple[int, int]:
     """Bring deleted/archived rows back when their file is imported again.
 
     Each row is re-checked against the preflight hashes and archive state
@@ -257,12 +259,16 @@ def _restore_archived_duplicates(
     conflict re-enters review. A changed row is skipped instead of failing
     the whole job. Callers invoke this only for a non-cancelled job, so the
     restore either runs to the end or does not start.
+
+    Returns ``(restored, failed)``. A restore that raises unexpectedly is
+    counted and skipped: the import itself already committed, so it must not
+    turn into a failed job with a half-applied state.
     """
     if not restore_ids or not hashes:
-        return 0
+        return 0, 0
     from app.core import invoices  # local import avoids a module cycle
 
-    restored = 0
+    restored = failed = 0
     for invoice_id in restore_ids:
         row = connection.execute(
             "SELECT archived_at, file_sha256 FROM invoices WHERE id = ?",
@@ -274,8 +280,11 @@ def _restore_archived_duplicates(
             invoices.restore_invoice(connection, invoice_id)
         except invoices.InvoiceError:
             continue
+        except Exception:  # noqa: BLE001 - keep the committed import reportable
+            failed += 1
+            continue
         restored += 1
-    return restored
+    return restored, failed
 
 
 def _ocr_available() -> bool:
@@ -383,9 +392,9 @@ def execute_plan(
         )
         retry_cancelled = bool(retry and retry.cancelled)
         cancelled = cancel is not None and cancel.is_set()
-        restored = 0
+        restored, restore_failed = 0, 0
         if restore_archived and not cancelled and not retry_cancelled:
-            restored = _restore_archived_duplicates(
+            restored, restore_failed = _restore_archived_duplicates(
                 connection, plan.restore_ids, plan.duplicate_hashes
             )
         return ImportSummary(
@@ -404,6 +413,7 @@ def execute_plan(
             reparsed=retry.reparsed if retry else 0,
             reparse_failed=retry.failed if retry else 0,
             restored=restored,
+            restore_failed=restore_failed,
             cancelled=cancelled or retry_cancelled,
         )
 
@@ -524,9 +534,9 @@ def execute_plan(
             cancel=cancel,
         )
     retry_cancelled = bool(retry and retry.cancelled)
-    restored = 0
+    restored, restore_failed = 0, 0
     if restore_archived and not cancelled and not retry_cancelled:
-        restored = _restore_archived_duplicates(
+        restored, restore_failed = _restore_archived_duplicates(
             connection, plan.restore_ids, plan.duplicate_hashes
         )
     return ImportSummary(
@@ -545,6 +555,7 @@ def execute_plan(
         reparsed=retry.reparsed if retry else 0,
         reparse_failed=retry.failed if retry else 0,
         restored=restored,
+        restore_failed=restore_failed,
         cancelled=cancelled or retry_cancelled,
     )
 

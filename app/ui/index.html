@@ -865,7 +865,8 @@
             另有 <b>{{ importPlan.reparse_candidates }}</b> 张旧扫描记录会自动补识别。
           </p>
           <p v-if="importPlan.restore_candidates && !importPlan.new_files">
-            该文件夹有 <b>{{ importPlan.restore_candidates }}</b> 条已删除/已归档记录，确认后将恢复到发票池。
+            该文件夹有 <b>{{ importPlan.restore_candidates }}</b> 条已删除/已归档记录，确认后将恢复到发票池
+            （与现有票号冲突的会重新进入待确认）。
           </p>
           <label v-if="importPlan.restore_candidates && importPlan.new_files" class="check">
             <input type="checkbox" v-model="importRestore">

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import dataclasses
 import json
 import shutil
+import sqlite3
 import threading
 from decimal import Decimal
 from pathlib import Path
@@ -913,10 +915,198 @@ def test_restore_skips_rows_whose_hash_no_longer_matches(tmp_path: Path) -> None
 def test_restore_candidate_lookup_chunks_large_folders(tmp_path: Path) -> None:
     connection = db.connect(tmp_path / "invoices.db")
     try:
-        # More hashes than one IN (...) list may bind: lookups must chunk
-        # instead of failing with "too many SQL variables".
-        hashes = {f"{index:064x}" for index in range(1200)}
-        assert importer._archived_duplicate_ids(connection, hashes) == []
-        assert importer._unrecognized_duplicate_ids(connection, hashes) == []
+        hashes = sorted(f"{index:064x}" for index in range(1200))
+        stamp = "2026-12-29T00:00:00+00:00"
+        with connection:
+            batch = connection.execute(
+                "INSERT INTO batches (created_at, label, source_dir) VALUES (?, ?, ?)",
+                (stamp, "big", str(tmp_path)),
+            ).lastrowid
+            # Hits the first chunk, the exact 500 boundary, the next chunk and
+            # the last entry: chunking must return all of them in id order.
+            for position in (0, 499, 500, 1199):
+                digest = hashes[position]
+                source = str(tmp_path / f"{position}.pdf")
+                connection.execute(
+                    "INSERT INTO files (sha256, batch_id, source_path, page_count,"
+                    " imported_at) VALUES (?, ?, ?, 1, ?)",
+                    (digest, batch, source, stamp),
+                )
+                connection.execute(
+                    "INSERT INTO invoices (batch_id, file_sha256, source_path,"
+                    " page_index, page_count, invoice_type, archived_at, imported_at)"
+                    " VALUES (?, ?, ?, 0, 1, 'full_digital_normal', ?, ?)",
+                    (batch, digest, source, stamp, stamp),
+                )
+        ids = [row[0] for row in connection.execute("SELECT id FROM invoices ORDER BY id")]
+        assert importer._archived_duplicate_ids(connection, set(hashes)) == ids
+        assert importer._unrecognized_duplicate_ids(connection, set(hashes)) == []
+        # Archived rows never count as OCR candidates; an active unrecognized
+        # row at the chunk boundary is returned once, in id order.
+        connection.execute(
+            "UPDATE invoices SET archived_at = '', invoice_type = 'scanned'"
+            " WHERE id = ?",
+            (ids[1],),
+        )
+        connection.commit()
+        assert importer._unrecognized_duplicate_ids(connection, set(hashes)) == [ids[1]]
+        assert importer._archived_duplicate_ids(connection, set(hashes)) == [
+            ids[0],
+            ids[2],
+            ids[3],
+        ]
+    finally:
+        connection.close()
+
+
+def test_unrecognized_lookup_ignores_archived_rows(tmp_path: Path) -> None:
+    folder = tmp_path / "october"
+    write_invoice(folder, "a.pdf", number="26502000000000000331")
+    write_invoice(folder, "b.pdf", number="26502000000000000332")
+    write_invoice(folder, "c.pdf", number="26502000000000000333")
+
+    connection = db.connect(tmp_path / "invoices.db")
+    try:
+        import_folder(connection, folder)
+        all_ids = [
+            row[0] for row in connection.execute("SELECT id FROM invoices ORDER BY id")
+        ]
+        connection.execute(
+            "UPDATE invoices SET invoice_type = 'scanned', invoice_number = ''"
+        )
+        connection.commit()
+        invoices.delete_invoices(connection, [all_ids[1]])
+
+        plan = importer.plan_import(connection, folder)
+        assert plan.reparse_candidates == 2
+        assert importer._unrecognized_duplicate_ids(
+            connection, set(plan.duplicate_hashes)
+        ) == [all_ids[0], all_ids[2]]
+        assert importer._archived_duplicate_ids(
+            connection, set(plan.duplicate_hashes)
+        ) == [all_ids[1]]
+    finally:
+        connection.close()
+
+
+def test_cancelled_reparse_retry_skips_the_restore(
+    tmp_path: Path, monkeypatch
+) -> None:
+    folder = tmp_path / "december"
+    write_invoice(folder, "a.pdf", number="26502000000000000301")
+    write_invoice(folder, "b.pdf", number="26502000000000000302")
+
+    connection = db.connect(tmp_path / "invoices.db")
+    try:
+        import_folder(connection, folder)
+        rows = connection.execute(
+            "SELECT id FROM invoices ORDER BY id"
+        ).fetchall()
+        old_id, scanned_id = rows[0][0], rows[1][0]
+        invoices.delete_invoices(connection, [old_id], allow_invoices=True)
+        # Make the other row an old OCR candidate so a retry would run.
+        connection.execute(
+            "UPDATE invoices SET invoice_type = 'scanned', invoice_number = ''"
+            " WHERE id = ?",
+            (scanned_id,),
+        )
+        connection.commit()
+
+        class CancelledRetry:
+            candidates = 1
+            reparsed = 0
+            failed = 0
+            cancelled = True
+
+        monkeypatch.setattr(
+            importer,
+            "_retry_unrecognized_duplicates",
+            lambda *args, **kwargs: CancelledRetry(),
+        )
+        plan = importer.plan_import(connection, folder)
+        summary = importer.execute_plan(connection, plan, restore_archived=True)
+        assert summary.restored == 0
+        assert summary.cancelled is True
+        row = connection.execute(
+            "SELECT archived_at FROM invoices WHERE id = ?", (old_id,)
+        ).fetchone()
+        assert row["archived_at"] != ""
+    finally:
+        connection.close()
+
+
+def test_cancel_before_commit_does_not_restore(tmp_path: Path) -> None:
+    folder = tmp_path / "december"
+    write_invoice(folder, "a.pdf", number="26502000000000000311")
+
+    connection = db.connect(tmp_path / "invoices.db")
+    try:
+        import_folder(connection, folder)
+        old_id = connection.execute("SELECT id FROM invoices").fetchone()[0]
+        invoices.delete_invoices(connection, [old_id], allow_invoices=True)
+        write_invoice(folder, "b.pdf", number="26502000000000000312")
+
+        plan = importer.plan_import(connection, folder)
+        assert plan.new_files == 1
+        cancel = threading.Event()
+        cancel.set()
+        with pytest.raises(importer.ImportCancelled):
+            importer.execute_plan(connection, plan, restore_archived=True, cancel=cancel)
+        row = connection.execute(
+            "SELECT archived_at FROM invoices WHERE id = ?", (old_id,)
+        ).fetchone()
+        assert row["archived_at"] != ""
+    finally:
+        connection.close()
+
+
+def test_restore_error_is_counted_without_undoing_the_import(
+    tmp_path: Path, monkeypatch
+) -> None:
+    folder = tmp_path / "december"
+    write_invoice(folder, "a.pdf", number="26502000000000000321")
+    write_invoice(folder, "b.pdf", number="26502000000000000322")
+
+    connection = db.connect(tmp_path / "invoices.db")
+    try:
+        import_folder(connection, folder)
+        ids = [
+            row[0] for row in connection.execute("SELECT id FROM invoices ORDER BY id")
+        ]
+        invoices.delete_invoices(connection, ids, allow_invoices=True)
+
+        real_restore = invoices.restore_invoice
+        calls = {"count": 0}
+
+        def flaky_restore(conn, invoice_id, **kwargs):
+            calls["count"] += 1
+            if calls["count"] == 2:
+                raise sqlite3.OperationalError("database is locked")
+            return real_restore(conn, invoice_id, **kwargs)
+
+        monkeypatch.setattr(invoices, "restore_invoice", flaky_restore)
+        plan = importer.plan_import(connection, folder)
+        summary = importer.execute_plan(connection, plan, restore_archived=True)
+        assert summary.restored == 1
+        assert summary.restore_failed == 1
+        assert summary.cancelled is False
+    finally:
+        connection.close()
+
+
+def test_restore_skips_missing_rows(tmp_path: Path) -> None:
+    folder = tmp_path / "december"
+    write_invoice(folder, "a.pdf")
+
+    connection = db.connect(tmp_path / "invoices.db")
+    try:
+        import_folder(connection, folder)
+        invoice_id = connection.execute("SELECT id FROM invoices").fetchone()[0]
+        invoices.delete_invoices(connection, [invoice_id], allow_invoices=True)
+        plan = importer.plan_import(connection, folder)
+        plan = dataclasses.replace(plan, restore_ids=(9999, invoice_id))
+        summary = importer.execute_plan(connection, plan, restore_archived=True)
+        assert summary.restored == 1
+        assert summary.restore_failed == 0
     finally:
         connection.close()

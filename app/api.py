@@ -1441,6 +1441,7 @@ class Api:
             "reparsed": summary.reparsed,
             "reparse_failed": summary.reparse_failed,
             "restored": summary.restored,
+            "restore_failed": summary.restore_failed,
             "cancelled": summary.cancelled,
         }
 
