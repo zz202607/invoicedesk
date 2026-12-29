@@ -265,6 +265,7 @@ def _extract_method(script: str, signature: str) -> str:
 
 
 def _run_node(program: str):
+    # Missing node fails loudly: a silent skip would drop the behaviour checks.
     node = shutil.which("node")
     assert node is not None, "node is required for the UI behaviour tests"
     completed = subprocess.run(
@@ -272,6 +273,7 @@ def _run_node(program: str):
         capture_output=True,
         text=True,
         encoding="utf-8",
+        timeout=30,
         check=True,
     )
     return json.loads(completed.stdout)
