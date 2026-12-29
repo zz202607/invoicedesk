@@ -566,3 +566,33 @@ def test_invoice_briefs(connection) -> None:
     assert briefs[invoice_id].amount_total_cents == 8800
     assert workbench.invoice_briefs(connection, ()) == {}
     assert db.cents_to_money(briefs[invoice_id].amount_total_cents) == Decimal("88.00")
+
+
+def test_unknown_stays_counted_while_itinerary_is_split_out(connection) -> None:
+    add_invoice(connection, index=1, number="N1", amount=Decimal("120.00"))
+    add_invoice(
+        connection, index=2, number="", invoice_type=InvoiceType.UNKNOWN, amount=None
+    )
+    itinerary_id = add_invoice(
+        connection,
+        index=3,
+        number="",
+        invoice_type=InvoiceType.ITINERARY,
+        amount=Decimal("99.00"),
+        category="差旅费",
+    )
+    rows = workbench.list_invoices(connection)
+    summary = workbench.summarize_invoices(rows)
+    assert summary.count == 2
+    assert summary.itinerary_count == 1
+    assert summary.missing_amount_count == 1
+    assert summary.total_cents == 12000
+    assert next(row for row in rows if row.id == itinerary_id).is_invoice is False
+
+    dashboard = workbench.dashboard_summary(rows)
+    assert dashboard.count == summary.count
+    assert dashboard.total_cents == summary.total_cents
+    assert dashboard.missing_amount_count == summary.missing_amount_count
+    assert sum(item.count for item in dashboard.categories) == 2
+    assert sum(item.total_cents for item in dashboard.categories) == 12000
+    assert sum(item.count for item in dashboard.months) == 2

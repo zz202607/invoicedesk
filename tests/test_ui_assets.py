@@ -385,3 +385,33 @@ def test_itinerary_classification_and_delete_are_wired() -> None:
     assert "已归档 / 已删除" in html
     # Deleting a selection that includes real invoices needs a second confirm.
     assert "含已识别发票" in script
+
+
+def test_non_invoice_types_and_delete_guards_stay_in_sync() -> None:
+    import re
+
+    from app.core.models import NON_INVOICE_TYPES
+
+    script = (UI / "app.js").read_text(encoding="utf-8")
+    match = re.search(
+        r"isNonInvoice\(invoice\) \{\s*return \[([^\]]*)\]\.includes\(", script
+    )
+    assert match is not None
+    listed = sorted(re.findall(r"'([a-z_]+)'", match.group(1)))
+    assert listed == sorted(NON_INVOICE_TYPES)
+
+    # Deleting a previewed record never jumps to an unrelated review item.
+    drop = script[
+        script.index("async dropFromReviewQueue(") : script.index("async stepPreview(")
+    ]
+    assert "if (index < 0) return;" in drop
+    assert "Math.max(index, 0)" not in drop
+
+    # Batch delete refuses unsaved edits on the previewed invoice.
+    batch = script[
+        script.index("async deleteSelectedInvoices(") : script.index(
+            "async dropFromReviewQueue("
+        )
+    ]
+    assert "ids.includes(this.preview.invoice.id)" in batch
+    assert "未保存的修正" in batch

@@ -576,6 +576,12 @@ def test_export_excludes_itineraries_from_excel_print_and_group_pdfs(
     assert "合计 1,060.00 元" in captured.out
 
     detail = load_workbook(output / EXCEL_FILENAME)["发票明细"]
+    sequence = [
+        detail.cell(row=row, column=1).value
+        for row in range(2, detail.max_row + 1)
+        if isinstance(detail.cell(row=row, column=1).value, (int, float))
+    ]
+    assert sequence == [1]
     names = [
         detail.cell(row=row, column=15).value
         for row in range(2, detail.max_row + 1)
@@ -585,12 +591,11 @@ def test_export_excludes_itineraries_from_excel_print_and_group_pdfs(
 
     with fitz.open(output / PRINT_FILENAME) as document:
         assert document.page_count == 1
-    merged = [
-        path
-        for path in (output / GROUP_DIRNAME).rglob("*.pdf")
-        if path.name.startswith("总合并")
-    ]
-    assert merged
-    for path in merged:
+    group_dir = output / GROUP_DIRNAME
+    group_pdfs = list(group_dir.rglob("*.pdf"))
+    assert group_pdfs
+    assert [path for path in group_pdfs if path.name.startswith("总合并")]
+    for path in group_pdfs:
         with fitz.open(path) as document:
             assert document.page_count == 1
+    assert [path for path in output.rglob("*") if "行程" in path.name] == []

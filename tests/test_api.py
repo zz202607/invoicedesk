@@ -1931,6 +1931,7 @@ def test_itinerary_summary_and_delete_endpoint(api: Api, tmp_path: Path) -> None
     assert listing["data"]["summary"]["total_cents"] == 0
     assert listing["data"]["summary"]["itinerary_count"] == 1
     assert listing["data"]["rows"][0]["invoice_type"] == "itinerary"
+    assert listing["data"]["rows"][0]["type_label"] == "打车行程单"
 
     only = api.list_invoices({"itinerary_only": True})
     assert [row["id"] for row in only["data"]["rows"]] == [itinerary_id]
@@ -1963,6 +1964,7 @@ def test_itinerary_summary_and_delete_endpoint(api: Api, tmp_path: Path) -> None
     assert after["data"]["summary"]["itinerary_count"] == 0
     archived = api.list_conflicts()["data"]["archived"]
     assert [row["id"] for row in archived] == [itinerary_id]
+    assert archived[0]["type_label"] == "打车行程单"
 
     restored = api.restore_invoice(itinerary_id)
     assert restored["ok"] is True
@@ -1993,15 +1995,22 @@ def test_delete_invoices_endpoint_error_paths(api: Api, tmp_path: Path) -> None:
     assert empty["ok"] is False and "选择" in empty["error"]
 
     bad = api.delete_invoices(["not-a-number"])
-    assert bad["ok"] is False
+    assert bad["ok"] is False and "编号" in bad["error"]
 
     not_bool = api.delete_invoices([itinerary_id], "yes")
     assert not_bool["ok"] is False and "布尔" in not_bool["error"]
+    for flag in (1, 0):
+        non_bool_flag = api.delete_invoices([itinerary_id], flag)
+        assert non_bool_flag["ok"] is False
+        assert "布尔" in non_bool_flag["error"]
+        assert "data" not in non_bool_flag
 
     scalar = api.delete_invoices("12")
-    assert scalar["ok"] is False
+    assert scalar["ok"] is False and "选择" in scalar["error"]
     nothing = api.delete_invoices(None)
-    assert nothing["ok"] is False
+    assert nothing["ok"] is False and "选择" in nothing["error"]
+    still_there = api.list_invoices({"itinerary_only": True})
+    assert [row["id"] for row in still_there["data"]["rows"]] == [itinerary_id]
 
     refused = api.delete_invoices([invoice_id])
     assert refused["ok"] is False and "已识别发票" in refused["error"]

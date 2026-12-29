@@ -526,6 +526,57 @@ def test_batch_stats_excludes_itineraries(tmp_path: Path) -> None:
         assert after[0].amount_total == Decimal("1060.00")
         assert after[1].invoice_count == 0
         assert after[1].amount_total == Decimal("0.00")
+
+        # An archived itinerary must not count either.
+        extra = db.insert_invoice(
+            connection,
+            batch_id=mixed,
+            sha256="mixed-hash",
+            invoice=sample_invoice(
+                source_path=r"D:\invoices\trip2.pdf",
+                page_index=2,
+                invoice_type=InvoiceType.ITINERARY,
+                invoice_number="",
+                amount_total=Decimal("5.00"),
+            ),
+        )
+        connection.execute(
+            "UPDATE invoices SET archived_at = '2020-01-01T00:00:00+00:00'"
+            " WHERE id = ?",
+            (extra,),
+        )
+        connection.commit()
+        archived_stats = db.batch_stats(connection)
+        assert archived_stats[0].invoice_count == 1
+        assert archived_stats[0].amount_total == Decimal("1060.00")
+
+        # Unknown records still count as invoices, as the pool summary does.
+        unknown_batch = db.create_batch(
+            connection, label="未识别", source_dir=r"D:\unknown"
+        )
+        db.insert_file(
+            connection,
+            sha256="unknown-hash",
+            batch_id=unknown_batch,
+            source_path=r"D:\unknown\u.pdf",
+            page_count=1,
+        )
+        db.insert_invoice(
+            connection,
+            batch_id=unknown_batch,
+            sha256="unknown-hash",
+            invoice=sample_invoice(
+                source_path=r"D:\unknown\u.pdf",
+                invoice_type=InvoiceType.UNKNOWN,
+                invoice_number="",
+                amount_total=Decimal("10.00"),
+            ),
+        )
+        final = {stat.id: stat for stat in db.batch_stats(connection)}
+        assert final[unknown_batch].invoice_count == 1
+        assert final[unknown_batch].amount_total == Decimal("10.00")
+        assert final[mixed].invoice_count == 1
+        assert final[mixed].amount_total == Decimal("1060.00")
     finally:
         connection.close()
 

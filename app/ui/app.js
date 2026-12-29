@@ -2185,6 +2185,14 @@ createApp({
     async deleteSelectedInvoices() {
       const ids = [...this.selected];
       if (!ids.length || !!this.busy) return;
+      if (
+        this.preview &&
+        this.previewDirty &&
+        ids.includes(this.preview.invoice.id)
+      ) {
+        this.notify('当前发票有未保存的修正，请先保存或放弃后再删除。', 'error');
+        return;
+      }
       const nonInvoice = this.invoices.filter(
         (row) => ids.includes(row.id) && this.isNonInvoice(row)
       ).length;
@@ -2239,9 +2247,10 @@ createApp({
       const queue = this.reviewQueue;
       if (!queue) return;
       const index = queue.findIndex((row) => row.id === invoice.id);
-      if (index >= 0) queue.splice(index, 1);
+      if (index < 0) return;
+      queue.splice(index, 1);
       if (!queue.length) return;
-      const next = queue[Math.min(Math.max(index, 0), queue.length - 1)];
+      const next = queue[Math.min(index, queue.length - 1)];
       await this.openPreview(next);
     },
 
