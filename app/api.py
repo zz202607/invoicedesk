@@ -246,6 +246,7 @@ def _invoice_dict(row: workbench.InvoiceRow) -> dict[str, Any]:
         "source_exists": row.source_exists,
         "page_index": row.page_index,
         "page_count": row.page_count,
+        "invoice_type": row.invoice_type,
         "type_label": row.type_label,
         "invoice_number": row.invoice_number,
         "invoice_date": row.invoice_date,
@@ -381,6 +382,7 @@ def _invoice_filters(payload: dict[str, Any]) -> dict[str, Any]:
         "include_review": bool(payload.get("include_review", True)),
         "unlinked_only": bool(payload.get("unlinked_only", False)),
         "unrecognized_only": bool(payload.get("unrecognized_only", False)),
+        "itinerary_only": bool(payload.get("itinerary_only", False)),
         "review_only": bool(payload.get("review_only", False)),
         "search": str(payload.get("search") or "").strip(),
     }
@@ -780,6 +782,7 @@ class Api:
                 "missing_amount_count": summary.missing_amount_count,
                 "total_cents": summary.total_cents,
                 "total": _money(summary.total_cents),
+                "itinerary_count": summary.itinerary_count,
             },
         }
 
@@ -1000,6 +1003,25 @@ class Api:
             return _invoice_state(connection, identifier)
 
     @_endpoint
+    def delete_invoices(
+        self, invoice_ids: list[int], allow_invoices: bool = False
+    ) -> dict[str, Any]:
+        """Remove records from the pool (e.g. itineraries that are not invoices).
+
+        Soft delete via ``archived_at``: restorable from the archived list,
+        never touches the source PDF. Recognized invoices need
+        ``allow_invoices=True`` (the UI asks for a second confirmation).
+        """
+        ids = _invoice_ids(invoice_ids)
+        if not isinstance(allow_invoices, bool):
+            raise ReportError("删除选项必须是布尔值")
+        with contextlib.closing(self._connect()) as connection:
+            result = invoices.delete_invoices(
+                connection, ids, allow_invoices=allow_invoices
+            )
+        return {"deleted_ids": list(result.deleted_ids)}
+
+    @_endpoint
     def set_rule_enabled(self, rule_id: int, enabled: bool) -> dict[str, Any]:
         identifier = _int_id(rule_id, "规则编号")
         if not isinstance(enabled, bool):
@@ -1206,6 +1228,7 @@ class Api:
             "skipped_linked": result.skipped_linked,
             "skipped_missing_amount": result.skipped_missing_amount,
             "skipped_missing_date": result.skipped_missing_date,
+            "skipped_non_invoice": result.skipped_non_invoice,
             "skipped": result.skipped,
         }
 

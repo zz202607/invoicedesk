@@ -511,6 +511,7 @@ def batch_stats(connection: sqlite3.Connection) -> list[BatchStats]:
                COALESCE(SUM(i.amount_total_cents), 0) AS amount_cents
         FROM batches b
         LEFT JOIN invoices i ON i.batch_id = b.id AND i.archived_at = ''
+            AND i.invoice_type <> 'itinerary'
         GROUP BY b.id
         ORDER BY b.id
         """

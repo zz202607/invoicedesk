@@ -151,6 +151,7 @@
           >
           <label class="check"><input type="checkbox" v-model="filters.unlinked_only" @change="refreshInvoices(true)">仅未关联</label>
           <label class="check" title="只看扫描件/图片等未识别的发票"><input type="checkbox" v-model="filters.unrecognized_only" @change="refreshInvoices(true)">仅未识别</label>
+          <label class="check" title="只看打车行程单等非发票文档"><input type="checkbox" v-model="filters.itinerary_only" @change="refreshInvoices(true)">仅行程单</label>
           <label class="check"><input type="checkbox" v-model="filters.include_review" @change="refreshInvoices(true)">含待确认</label>
           <input type="date" v-model="filters.date_from" @change="refreshInvoices(true)" title="开票日期起">
           <input type="date" v-model="filters.date_to" @change="refreshInvoices(true)" title="开票日期止">
@@ -166,6 +167,7 @@
         <div class="summary-bar">
           <span><b>{{ invoiceSummary.count }}</b> 张发票</span>
           <span title="缺失金额的发票不计入合计">合计 <b>¥{{ invoiceSummary.total }}</b></span>
+          <span v-if="invoiceSummary.itinerary_count" class="warn" title="行程单不是发票：不计入合计与导出；可勾选后删除">行程单 {{ invoiceSummary.itinerary_count }} 张（非发票）</span>
           <button
             v-if="invoiceSummary.review_count"
             class="summary-action"
@@ -232,6 +234,7 @@
                   >{{ row.category }}</button>
                 </td>
                 <td class="status-cell">
+                  <span v-if="row.invoice_type === 'itinerary'" class="badge soft" title="打车行程单，不是发票；不计入合计与导出">行程单·非发票</span>
                   <span v-if="row.needs_review" class="badge warn">待确认</span>
                   <span
                     v-if="row.warning_text && row.warning_text.includes('OCR')"
@@ -262,6 +265,12 @@
             :disabled="!activeLine || !selected.length || !!busy"
             @click="linkToActiveLine"
           >关联到第 {{ activeLine ? activeLine.sequence : '—' }} 行</button>
+          <button
+            class="btn danger"
+            :disabled="!selected.length || !!busy"
+            title="不是发票的记录（如行程单）：移出发票池，可恢复"
+            @click="deleteSelectedInvoices"
+          >删除所选（{{ selected.length }}）</button>
         </div>
       </section>
 
@@ -460,6 +469,14 @@
           title="确认已人工核对；识别警告与低置信记录仍会保留"
           @click="confirmInvoice"
         >确认无误</button>
+        <button
+          class="btn danger"
+          :disabled="previewSaving || !!busy || preview.invoice.linked"
+          :title="preview.invoice.linked
+            ? '已关联报销单，请先从报销单移除再删除'
+            : '不是发票（如行程单）：从发票池删除这条记录，可恢复'"
+          @click="deletePreviewInvoice"
+        >删除</button>
         <span v-if="previewDirty" class="warn">未保存</span>
         <span class="spacer"></span>
         <span class="muted">只改本地数据，不动源文件</span>
@@ -706,6 +723,7 @@
         <p class="muted">
           同一票号出现多条记录时，在这里保留一张、归档其余。归档不会删除源发票文件，
           随时可以在下方恢复；已关联报销单的发票不能归档。
+          从发票池删除的非发票记录（如行程单）也列在下方，可随时恢复。
         </p>
         <div v-if="conflictsLoading" class="empty">正在加载…</div>
         <template v-else>
@@ -787,9 +805,9 @@
           </div>
 
           <div class="conflict-archived">
-            <h3>已归档（{{ conflictArchived.length }}）</h3>
+            <h3>已归档 / 已删除（{{ conflictArchived.length }}）</h3>
             <div v-if="!conflictArchived.length" class="muted">
-              还没有归档记录。
+              还没有归档或删除的记录。
             </div>
             <table v-else class="data-table">
               <thead>
@@ -804,7 +822,7 @@
               </thead>
               <tbody>
                 <tr v-for="row in conflictArchived" :key="row.id">
-                  <td>{{ row.invoice_number }}</td>
+                  <td>{{ row.invoice_number || row.type_label }}</td>
                   <td>{{ row.invoice_date || '—' }}</td>
                   <td>{{ displayText(row.seller_name, 20) }}</td>
                   <td class="num">{{ row.amount || '—' }}</td>

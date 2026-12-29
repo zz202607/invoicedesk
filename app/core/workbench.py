@@ -23,6 +23,7 @@ from app.core.export import (
     parse_warnings,
     redact_paths,
 )
+from app.core.models import InvoiceType
 from app.core.text import normalize
 
 MAX_PREVIEW_EDGE = 4000  # pixels per side; A4 at zoom 3 is ~2526px tall
@@ -79,6 +80,11 @@ class InvoiceRow:
     def is_linked(self) -> bool:
         return bool(self.links)
 
+    @property
+    def is_invoice(self) -> bool:
+        """False for recognized non-invoice documents (e.g. 打车行程单)."""
+        return self.invoice_type != InvoiceType.ITINERARY.value
+
 
 @dataclass(frozen=True)
 class InvoiceSummary:
@@ -87,6 +93,7 @@ class InvoiceSummary:
     linked_count: int
     missing_amount_count: int
     total_cents: int
+    itinerary_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -164,6 +171,7 @@ def list_invoices(
     include_review: bool = True,
     unlinked_only: bool = False,
     unrecognized_only: bool = False,
+    itinerary_only: bool = False,
     review_only: bool = False,
     search: str = "",
     invoice_id: int | None = None,
@@ -216,6 +224,9 @@ def list_invoices(
         )
     if unrecognized_only:
         where.append("i.invoice_type IN ('scanned', 'unknown', 'error')")
+    if itinerary_only:
+        where.append("i.invoice_type = ?")
+        params.append(InvoiceType.ITINERARY.value)
     if review_only:
         # The review queue walks these rows one by one; combine with the batch
         # or date filters to scope a single month's cleanup.
@@ -345,12 +356,20 @@ def list_conflict_groups(connection: sqlite3.Connection) -> list[ConflictGroup]:
 
 
 def summarize_invoices(rows: list[InvoiceRow]) -> InvoiceSummary:
+    # Non-invoice documents (行程单) are listed so they can be reviewed and
+    # deleted, but they never count as invoices or into the money total.
+    # Review work stays aligned with list_invoices(review_only=True): every
+    # record flagged needs_review (invoice or itinerary) is counted.
+    invoices = [row for row in rows if row.is_invoice]
     return InvoiceSummary(
-        count=len(rows),
+        count=len(invoices),
         review_count=sum(1 for row in rows if row.needs_review),
-        linked_count=sum(1 for row in rows if row.is_linked),
-        missing_amount_count=sum(1 for row in rows if row.amount_total_cents is None),
-        total_cents=sum(row.amount_total_cents or 0 for row in rows),
+        linked_count=sum(1 for row in invoices if row.is_linked),
+        missing_amount_count=sum(
+            1 for row in invoices if row.amount_total_cents is None
+        ),
+        total_cents=sum(row.amount_total_cents or 0 for row in invoices),
+        itinerary_count=len(rows) - len(invoices),
     )
 
 
@@ -375,8 +394,13 @@ def dashboard_summary(rows: list[InvoiceRow]) -> DashboardSummary:
 
     Missing amounts are counted but excluded from money totals, matching the
     invoice pool summary. Categories and months keep zero-amount rows so a
-    count is never hidden by a missing amount.
+    count is never hidden by a missing amount. Non-invoice itineraries are
+    left out entirely.
     """
+    # The review-queue count includes flagged itineraries too, matching
+    # list_invoices(review_only=True).
+    review_count = sum(1 for row in rows if row.needs_review)
+    rows = [row for row in rows if row.is_invoice]
     summary = summarize_invoices(rows)
     category_groups: dict[str, list[int]] = {}
     month_groups: dict[str, list[int]] = {}
@@ -409,7 +433,7 @@ def dashboard_summary(rows: list[InvoiceRow]) -> DashboardSummary:
     return DashboardSummary(
         count=summary.count,
         total_cents=summary.total_cents,
-        review_count=summary.review_count,
+        review_count=review_count,
         linked_count=summary.linked_count,
         missing_amount_count=summary.missing_amount_count,
         missing_source_count=sum(1 for row in rows if not row.source_exists),

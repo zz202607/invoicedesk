@@ -11,7 +11,7 @@ import pytest
 from app.core import invoices, learning
 from app.core.importer import CONFLICT_WARNING, INCOMPLETE_WARNING
 from app.core.models import InvoiceType
-from tests.report_factory import add_invoice, make_db
+from tests.report_factory import add_invoice, add_line, make_db, make_report
 
 
 def _row(connection: sqlite3.Connection, invoice_id: int) -> sqlite3.Row:
@@ -521,5 +521,325 @@ def test_edit_history_is_newest_first_and_capped(tmp_path: Path) -> None:
         history = invoices.invoice_edits(connection, invoice_id)
         assert [edit.new_value for edit in history] == ["第二次", "第一次"]
         assert len(invoices.invoice_edits(connection, invoice_id, limit=1)) == 1
+    finally:
+        connection.close()
+
+
+def test_delete_invoices_hides_records_and_can_be_restored(tmp_path: Path) -> None:
+    connection = make_db(tmp_path)
+    try:
+        itinerary_id = add_invoice(
+            connection,
+            index=1,
+            number="",
+            invoice_type=InvoiceType.ITINERARY,
+            item="打车行程单",
+            category="差旅费",
+        )
+        result = invoices.delete_invoices(connection, [itinerary_id])
+
+        assert result.deleted_ids == (itinerary_id,)
+        row = _row(connection, itinerary_id)
+        assert row["archived_at"] != ""
+        assert _edits(connection, itinerary_id)[-1]["field"] == "delete"
+
+        restored = invoices.restore_invoice(connection, itinerary_id)
+        assert restored.conflict_warning is None
+        assert _row(connection, itinerary_id)["archived_at"] == ""
+    finally:
+        connection.close()
+
+
+def test_delete_invoices_refuses_linked_archived_and_unknown(tmp_path: Path) -> None:
+    connection = make_db(tmp_path)
+    try:
+        linked = add_invoice(connection, index=1, number="L1")
+        report_id = make_report(connection)
+        add_line(connection, report_id, invoice_ids=[linked])
+        with pytest.raises(invoices.InvoiceError, match="已关联报销单"):
+            invoices.delete_invoices(connection, [linked])
+        assert _row(connection, linked)["archived_at"] == ""
+
+        free = add_invoice(
+            connection, index=2, number="", invoice_type=InvoiceType.ITINERARY
+        )
+        invoices.delete_invoices(connection, [free])
+        with pytest.raises(invoices.InvoiceError, match="已归档"):
+            invoices.delete_invoices(connection, [free])
+
+        with pytest.raises(invoices.InvoiceError, match="不存在"):
+            invoices.delete_invoices(connection, [9999])
+        with pytest.raises(invoices.InvoiceError, match="请选择"):
+            invoices.delete_invoices(connection, [])
+    finally:
+        connection.close()
+
+
+def test_delete_invoices_dedupes_and_uses_injected_timestamp(tmp_path: Path) -> None:
+    connection = make_db(tmp_path)
+    try:
+        itinerary_id = add_invoice(
+            connection, index=1, number="", invoice_type=InvoiceType.ITINERARY
+        )
+        result = invoices.delete_invoices(
+            connection,
+            [itinerary_id, itinerary_id],
+            deleted_at="2026-12-29T00:00:00+00:00",
+        )
+        assert result.deleted_ids == (itinerary_id,)
+        row = _row(connection, itinerary_id)
+        assert row["archived_at"] == "2026-12-29T00:00:00+00:00"
+        deletes = [e for e in _edits(connection, itinerary_id) if e["field"] == "delete"]
+        assert len(deletes) == 1
+        assert deletes[0]["edited_at"] == "2026-12-29T00:00:00+00:00"
+    finally:
+        connection.close()
+
+
+def test_delete_invoices_rolls_back_when_any_record_is_refused(tmp_path: Path) -> None:
+    connection = make_db(tmp_path)
+    try:
+        free = add_invoice(
+            connection, index=1, number="", invoice_type=InvoiceType.ITINERARY
+        )
+        linked = add_invoice(connection, index=2, number="L2")
+        free2 = add_invoice(
+            connection, index=3, number="", invoice_type=InvoiceType.ITINERARY
+        )
+        report_id = make_report(connection)
+        add_line(connection, report_id, invoice_ids=[linked])
+
+        with pytest.raises(invoices.InvoiceError):
+            invoices.delete_invoices(
+                connection, [free, linked, free2], allow_invoices=True
+            )
+
+        assert _row(connection, free)["archived_at"] == ""
+        assert _row(connection, free2)["archived_at"] == ""
+        assert _row(connection, linked)["archived_at"] == ""
+        assert [e for e in _edits(connection, free) if e["field"] == "delete"] == []
+        assert [e for e in _edits(connection, free2) if e["field"] == "delete"] == []
+        assert [e for e in _edits(connection, linked) if e["field"] == "delete"] == []
+    finally:
+        connection.close()
+
+
+def test_delete_invoices_needs_explicit_opt_in_for_real_invoices(tmp_path: Path) -> None:
+    connection = make_db(tmp_path)
+    try:
+        invoice_id = add_invoice(connection, index=1, number="INV1")
+        with pytest.raises(invoices.InvoiceError, match="已识别发票"):
+            invoices.delete_invoices(connection, [invoice_id])
+        assert _row(connection, invoice_id)["archived_at"] == ""
+
+        result = invoices.delete_invoices(
+            connection,
+            [invoice_id],
+            deleted_at="2020-01-01T00:00:00+00:00",
+            allow_invoices=True,
+        )
+        assert result.deleted_ids == (invoice_id,)
+        assert _row(connection, invoice_id)["archived_at"] != ""
+        deletes = [e for e in _edits(connection, invoice_id) if e["field"] == "delete"]
+        assert len(deletes) == 1
+        assert "已识别发票" in deletes[0]["new_value"]
+        assert "full_digital_normal" in deletes[0]["new_value"]
+        assert deletes[0]["edited_at"] == "2020-01-01T00:00:00+00:00"
+    finally:
+        connection.close()
+
+
+def test_delete_invoices_rechecks_linked_state_in_the_update(
+    tmp_path: Path, monkeypatch
+) -> None:
+    connection = make_db(tmp_path)
+    other = sqlite3.connect(str(tmp_path / "reports.db"))
+    try:
+        trip = add_invoice(
+            connection, index=1, number="", invoice_type=InvoiceType.ITINERARY
+        )
+        report_id = make_report(connection)
+        line_id = add_line(connection, report_id)
+
+        original = invoices._linked_report_months
+
+        def racy(conn, invoice_id):
+            result = original(conn, invoice_id)
+            # Another connection links the record right after the pre-check.
+            other.execute(
+                "INSERT INTO report_line_invoices (line_id, invoice_id)"
+                " VALUES (?, ?)",
+                (line_id, invoice_id),
+            )
+            other.commit()
+            return result
+
+        monkeypatch.setattr(invoices, "_linked_report_months", racy)
+
+        with pytest.raises(invoices.InvoiceError, match="刚刚被改动"):
+            invoices.delete_invoices(connection, [trip])
+        assert _row(connection, trip)["archived_at"] == ""
+        assert [e for e in _edits(connection, trip) if e["field"] == "delete"] == []
+    finally:
+        other.close()
+        connection.close()
+
+
+def test_delete_invoices_rechecks_non_invoice_type_in_the_update(
+    tmp_path: Path, monkeypatch
+) -> None:
+    connection = make_db(tmp_path)
+    other = sqlite3.connect(str(tmp_path / "reports.db"))
+    try:
+        record = add_invoice(
+            connection,
+            index=1,
+            number="",
+            invoice_type=InvoiceType.UNKNOWN,
+            amount=None,
+        )
+
+        original = invoices._linked_report_months
+
+        def racy(conn, invoice_id):
+            result = original(conn, invoice_id)
+            # Another connection reclassifies the row as a real invoice right
+            # after the pre-check (e.g. a concurrent reparse).
+            other.execute(
+                "UPDATE invoices SET invoice_type = ? WHERE id = ?",
+                (InvoiceType.TAXI.value, invoice_id),
+            )
+            other.commit()
+            return result
+
+        monkeypatch.setattr(invoices, "_linked_report_months", racy)
+
+        with pytest.raises(invoices.InvoiceError, match="刚刚被改动"):
+            invoices.delete_invoices(connection, [record])
+        assert _row(connection, record)["archived_at"] == ""
+        assert [e for e in _edits(connection, record) if e["field"] == "delete"] == []
+    finally:
+        other.close()
+        connection.close()
+
+
+def test_delete_invoices_refuses_mixed_batch_by_default(tmp_path: Path) -> None:
+    connection = make_db(tmp_path)
+    try:
+        trip = add_invoice(
+            connection, index=1, number="", invoice_type=InvoiceType.ITINERARY
+        )
+        invoice_id = add_invoice(connection, index=2, number="MIX1")
+        with pytest.raises(invoices.InvoiceError, match="已识别发票"):
+            invoices.delete_invoices(connection, [trip, invoice_id])
+        assert _row(connection, trip)["archived_at"] == ""
+        assert _row(connection, invoice_id)["archived_at"] == ""
+        assert [e for e in _edits(connection, trip) if e["field"] == "delete"] == []
+        assert [e for e in _edits(connection, invoice_id) if e["field"] == "delete"] == []
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize(
+    "invoice_type",
+    [
+        InvoiceType.ITINERARY,
+        InvoiceType.UNKNOWN,
+        InvoiceType.SCANNED,
+        InvoiceType.ERROR,
+    ],
+)
+def test_delete_invoices_default_path_covers_every_non_invoice_type(
+    tmp_path: Path, invoice_type: InvoiceType
+) -> None:
+    connection = make_db(tmp_path)
+    try:
+        record = add_invoice(
+            connection, index=1, number="", invoice_type=invoice_type, amount=None
+        )
+        result = invoices.delete_invoices(connection, [record])
+        assert result.deleted_ids == (record,)
+        assert _row(connection, record)["archived_at"] != ""
+        deletes = [e for e in _edits(connection, record) if e["field"] == "delete"]
+        assert len(deletes) == 1
+        assert deletes[0]["new_value"] == "删除（移出发票池）"
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize(
+    "invoice_type",
+    [
+        InvoiceType.FULL_DIGITAL_NORMAL,
+        InvoiceType.FULL_DIGITAL_SPECIAL,
+        InvoiceType.VAT_ELECTRONIC,
+        InvoiceType.TOLL,
+        InvoiceType.TRAIN,
+        InvoiceType.AIR_ITINERARY,
+        InvoiceType.TAXI,
+    ],
+)
+def test_delete_invoices_refuses_recognised_invoice_types_by_default(
+    tmp_path: Path, invoice_type: InvoiceType
+) -> None:
+    connection = make_db(tmp_path)
+    try:
+        record = add_invoice(connection, index=1, invoice_type=invoice_type)
+        with pytest.raises(invoices.InvoiceError, match="已识别发票"):
+            invoices.delete_invoices(connection, [record])
+        assert _row(connection, record)["archived_at"] == ""
+        assert [e for e in _edits(connection, record) if e["field"] == "delete"] == []
+    finally:
+        connection.close()
+
+
+def test_delete_invoices_rolls_back_mid_batch_when_a_later_row_changes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    connection = make_db(tmp_path)
+    other = sqlite3.connect(str(tmp_path / "reports.db"))
+    try:
+        first = add_invoice(
+            connection, index=1, number="", invoice_type=InvoiceType.ITINERARY
+        )
+        second = add_invoice(
+            connection, index=2, number="", invoice_type=InvoiceType.ITINERARY
+        )
+        original = invoices._linked_report_months
+        calls = {"n": 0}
+
+        def racy(conn, invoice_id):
+            result = original(conn, invoice_id)
+            calls["n"] += 1
+            if calls["n"] == 2:
+                # Another connection archives the second row between the
+                # validation pass and the UPDATE pass.
+                other.execute(
+                    "UPDATE invoices SET archived_at = 'elsewhere' WHERE id = ?",
+                    (invoice_id,),
+                )
+                other.commit()
+            return result
+
+        monkeypatch.setattr(invoices, "_linked_report_months", racy)
+
+        with pytest.raises(invoices.InvoiceError, match="刚刚被改动"):
+            invoices.delete_invoices(connection, [first, second])
+        # The first row was already updated; the failure must roll it back.
+        assert _row(connection, first)["archived_at"] == ""
+        assert _row(connection, second)["archived_at"] == "elsewhere"
+        assert [e for e in _edits(connection, first) if e["field"] == "delete"] == []
+        assert [e for e in _edits(connection, second) if e["field"] == "delete"] == []
+    finally:
+        other.close()
+        connection.close()
+
+
+def test_delete_invoices_caps_batch_size(tmp_path: Path) -> None:
+    connection = make_db(tmp_path)
+    try:
+        ids = list(range(1, invoices.MAX_DELETE_IDS + 2))
+        with pytest.raises(invoices.InvoiceError, match="一次最多删除"):
+            invoices.delete_invoices(connection, ids)
     finally:
         connection.close()

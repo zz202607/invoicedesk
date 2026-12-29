@@ -80,3 +80,21 @@ def test_summarize_counts_and_sums_only_present_amounts() -> None:
     assert summary.total == 3
     assert summary.review == 2
     assert summary.amount == Decimal("150.00")
+
+
+def test_itinerary_needs_review_only_with_warnings() -> None:
+    clean = ParsedInvoice(
+        source_path="trip.pdf",
+        invoice_type=InvoiceType.ITINERARY,
+        invoice_date="2020-12-23",
+        amount_total=Decimal("11.11"),
+        item_summary="打车行程单（1单行程）",
+        category="差旅费",
+    )
+    assert clean.needs_review is False
+    flagged = ParsedInvoice(
+        source_path="trip.pdf",
+        invoice_type=InvoiceType.ITINERARY,
+        warnings=["ocr result needs review"],
+    )
+    assert flagged.needs_review is True

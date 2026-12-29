@@ -154,9 +154,15 @@ def reparse_unrecognized(
                 continue
 
             rule_key = learning.apply_seller_rules(invoice, rules)
-            warnings = _merge_warnings(
-                _existing_warnings(row["warnings"]), invoice.warnings
-            )
+            if invoice.invoice_type is InvoiceType.ITINERARY:
+                # The document turned out to be a trip itinerary, not an
+                # invoice; the old "invoice field missing" warnings no longer
+                # describe anything.
+                warnings = list(invoice.warnings)
+            else:
+                warnings = _merge_warnings(
+                    _existing_warnings(row["warnings"]), invoice.warnings
+                )
             number = invoice.invoice_number
             conflict = False
             if number:

@@ -369,3 +369,19 @@ def test_first_run_wizard_is_wired_to_the_bridge() -> None:
     # The wizard must not let a stray backdrop click hide first-run setup.
     assert "welcomeFirstRun" in script
     assert "boot.first_run" in script
+
+
+def test_itinerary_classification_and_delete_are_wired() -> None:
+    html = (UI / "index.html").read_text(encoding="utf-8")
+    script = (UI / "app.js").read_text(encoding="utf-8")
+    # 行程单 rows carry their own badge and stay out of the invoice total.
+    assert "行程单·非发票" in html
+    assert "invoiceSummary.itinerary_count" in html
+    assert "itinerary_only" in script
+    # Non-invoice records can be deleted from the preview and the pool.
+    assert "delete_invoices" in script
+    assert "deletePreviewInvoice" in html
+    assert "deleteSelectedInvoices" in html
+    assert "已归档 / 已删除" in html
+    # Deleting a selection that includes real invoices needs a second confirm.
+    assert "含已识别发票" in script

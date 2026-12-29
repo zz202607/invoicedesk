@@ -86,10 +86,16 @@ class FromInvoicesResult:
     skipped_linked: int
     skipped_missing_amount: int
     skipped_missing_date: int
+    skipped_non_invoice: int = 0
 
     @property
     def skipped(self) -> int:
-        return self.skipped_linked + self.skipped_missing_amount + self.skipped_missing_date
+        return (
+            self.skipped_linked
+            + self.skipped_missing_amount
+            + self.skipped_missing_date
+            + self.skipped_non_invoice
+        )
 
 
 def _clean_text(value: str) -> str:
@@ -382,6 +388,7 @@ def add_line(
     with connection:
         if ids:
             _ensure_invoices_exist(connection, ids)
+            _reject_non_invoices(connection, ids)
         cursor = connection.execute(
             "INSERT INTO report_lines"
             " (report_id, line_date, category, description, amount_cents,"
@@ -426,6 +433,23 @@ def _ensure_invoices_exist(connection: sqlite3.Connection, ids: Sequence[int]) -
     if missing:
         shown = "、".join(f"#{invoice_id}" for invoice_id in missing[:5])
         raise ReportError(f"发票不存在：{shown}")
+
+
+def _reject_non_invoices(connection: sqlite3.Connection, ids: Sequence[int]) -> None:
+    """Refuse to attach a non-invoice document (行程单) as invoice evidence."""
+    placeholders = ",".join("?" for _ in ids)
+    blocked = [
+        row["id"]
+        for row in connection.execute(
+            f"SELECT id FROM invoices WHERE id IN ({placeholders})"
+            " AND archived_at = ''"
+            " AND invoice_type = 'itinerary'",
+            tuple(ids),
+        )
+    ]
+    if blocked:
+        shown = "、".join(f"#{value}" for value in blocked[:5])
+        raise ReportError(f"行程单不是发票，不能关联到报销行：{shown}")
 
 
 def add_mileage(
@@ -530,6 +554,7 @@ def link_invoices(
     added = 0
     with connection:
         _ensure_invoices_exist(connection, ids)
+        _reject_non_invoices(connection, ids)
         for invoice_id in ids:
             cursor = connection.execute(
                 "INSERT OR IGNORE INTO report_line_invoices (line_id, invoice_id)"
@@ -638,10 +663,11 @@ def add_lines_from_invoices(
     placeholders = ",".join("?" for _ in ids)
     rows = connection.execute(
         "SELECT i.id, i.invoice_date, i.invoice_number, i.seller_name,"
-        " i.item_summary, i.amount_total_cents, i.category,"
+        " i.item_summary, i.amount_total_cents, i.category, i.invoice_type,"
         " EXISTS (SELECT 1 FROM report_line_invoices li"
         "         WHERE li.invoice_id = i.id) AS linked"
-        f" FROM invoices i WHERE i.id IN ({placeholders})",
+        f" FROM invoices i WHERE i.id IN ({placeholders})"
+        " AND i.archived_at = ''",
         tuple(ids),
     ).fetchall()
     by_id = {row["id"]: row for row in rows}
@@ -650,11 +676,19 @@ def add_lines_from_invoices(
     skipped_linked = 0
     missing_amount = 0
     missing_date = 0
+    skipped_non_invoice = 0
     created_at = db.utc_now()
     project = normalize(project_name).strip()
     with connection:
         for invoice_id in ids:
-            row = by_id[invoice_id]
+            row = by_id.get(invoice_id)
+            if row is None:
+                # Archived between the existence check and this read.
+                raise ReportError(f"发票不存在：#{invoice_id}")
+            # Itineraries (行程单) are not invoices and never back a line.
+            if row["invoice_type"] == "itinerary":
+                skipped_non_invoice += 1
+                continue
             if row["linked"]:
                 skipped_linked += 1
                 continue
@@ -694,6 +728,7 @@ def add_lines_from_invoices(
         skipped_linked=skipped_linked,
         skipped_missing_amount=missing_amount,
         skipped_missing_date=missing_date,
+        skipped_non_invoice=skipped_non_invoice,
     )
 
 
@@ -710,8 +745,9 @@ def from_invoices(
 ) -> FromInvoicesResult:
     """Turn unlinked invoices into report lines (one line per invoice)."""
     _ensure_report(connection, report_id)
-    # Archived duplicates never become report lines.
-    filters: list[str] = ["i.archived_at = ''"]
+    # Archived duplicates never become report lines; itineraries are not
+    # invoices at all and cannot back a line.
+    filters: list[str] = ["i.archived_at = ''", "i.invoice_type <> 'itinerary'"]
     params: list[object] = []
     if batch_id is not None:
         filters.append("i.batch_id = ?")

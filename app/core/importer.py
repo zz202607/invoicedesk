@@ -27,6 +27,7 @@ import fitz
 
 from app.core import db, learning
 from app.core.appconfig import EXPORT_SUBDIR, LEGACY_DATA_SUBDIR
+from app.core.models import InvoiceType
 from app.core.parser import parse_pdf
 from app.core.text import normalize
 
@@ -400,7 +401,12 @@ def execute_plan(
                 invoices_imported += 1
                 if invoice.needs_review or extra_warnings:
                     needs_review += 1
-                if invoice.amount_total is not None:
+                # Itineraries are not invoices; their amounts must not inflate
+                # the import total (the invoice beside them already counts).
+                if (
+                    invoice.amount_total is not None
+                    and invoice.invoice_type is not InvoiceType.ITINERARY
+                ):
                     amount_total += invoice.amount_total
             invoices_duplicate += duplicate_count
             invoices_conflict += conflict_count

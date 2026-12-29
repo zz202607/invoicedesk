@@ -20,12 +20,14 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
 from app.core import db, learning
 from app.core.importer import CONFLICT_WARNING, INCOMPLETE_WARNING
+from app.core.models import NON_INVOICE_TYPES
 from app.core.text import normalize
 
 DUPLICATE_WARNING = "修正后票号与既有发票完全相同,需人工核对是否重复"
@@ -33,6 +35,9 @@ DUPLICATE_WARNING = "修正后票号与既有发票完全相同,需人工核对�
 CONFLICT_WARNINGS = (CONFLICT_WARNING, DUPLICATE_WARNING)
 ARCHIVE_FIELD = "archive"
 CONFLICT_FIELD = "conflict"
+DELETE_FIELD = "delete"
+MAX_DELETE_IDS = 500
+_NON_INVOICE_SORTED = tuple(sorted(NON_INVOICE_TYPES))
 # Red-letter invoices are legitimately negative, so only an absurd magnitude
 # (a typo such as one extra group of digits) is rejected. SQLite binds 64-bit
 # integers; this bound stays far below that while catching paste accidents.
@@ -106,6 +111,11 @@ class ConflictResolution:
 class RestoreResult:
     invoice_id: int
     conflict_warning: str | None
+
+
+@dataclass(frozen=True)
+class DeleteResult:
+    deleted_ids: tuple[int, ...]
 
 
 def _clean_text(value: str) -> str:
@@ -496,6 +506,93 @@ def reopen_invoice(
         new_value="待确认",
         edited_at=stamp,
     )
+
+
+def delete_invoices(
+    connection: sqlite3.Connection,
+    invoice_ids: Sequence[int],
+    *,
+    deleted_at: str | None = None,
+    allow_invoices: bool = False,
+) -> DeleteResult:
+    """Remove records from the pool (e.g. itineraries that are not invoices).
+
+    Deletion is the same soft delete as duplicate archiving: ``archived_at``
+    hides the record from every default read path while the row (and its
+    audit trail) stays in the database and ``restore_invoice`` can bring it
+    back. Records linked to a report line are refused so a submitted report
+    never loses its evidence; source PDFs are never touched.
+
+    Only non-invoice documents (``NON_INVOICE_TYPES``) are deleted by default;
+    a recognized invoice needs ``allow_invoices=True``, which the workbench
+    passes only after an explicit second confirmation. Deleting a recognized
+    invoice is marked as such in the ``delete`` audit row.
+    """
+    ids = list(dict.fromkeys(int(value) for value in invoice_ids))
+    if not ids:
+        raise InvoiceError("请选择要删除的记录")
+    if len(ids) > MAX_DELETE_IDS:
+        raise InvoiceError(f"一次最多删除 {MAX_DELETE_IDS} 条记录")
+    placeholders = ",".join("?" for _ in ids)
+    type_placeholders = ",".join("?" for _ in _NON_INVOICE_SORTED)
+    stamp = deleted_at or db.utc_now()
+    with connection:
+        rows = connection.execute(
+            f"SELECT * FROM invoices WHERE id IN ({placeholders})", tuple(ids)
+        ).fetchall()
+        found = {row["id"] for row in rows}
+        missing = [value for value in ids if value not in found]
+        if missing:
+            shown = "、".join(f"#{value}" for value in missing[:5])
+            raise InvoiceError(f"记录不存在：{shown}")
+        for row in rows:
+            if row["archived_at"]:
+                raise InvoiceError(f"记录 #{row['id']} 已归档或已删除")
+            months = _linked_report_months(connection, row["id"])
+            if months:
+                raise InvoiceError(
+                    f"记录 #{row['id']} 已关联报销单（{'、'.join(months)}），"
+                    "请先从报销单移除再删除"
+                )
+            if not allow_invoices and row["invoice_type"] not in NON_INVOICE_TYPES:
+                raise InvoiceError(
+                    f"记录 #{row['id']} 是已识别发票，不是非发票记录；"
+                    "确要删除需显式确认"
+                )
+        for row in rows:
+            # The UPDATE re-checks archived/linked/type state in the same
+            # statement, so another connection cannot link, archive or
+            # reclassify the record between the validation above and this write.
+            cursor = connection.execute(
+                "UPDATE invoices SET archived_at = ?"
+                " WHERE id = ? AND archived_at = ''"
+                f" AND (invoice_type IN ({type_placeholders}) OR ?)"
+                " AND NOT EXISTS (SELECT 1 FROM report_line_invoices li"
+                "                 WHERE li.invoice_id = invoices.id)",
+                (
+                    stamp,
+                    row["id"],
+                    *_NON_INVOICE_SORTED,
+                    1 if allow_invoices else 0,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise InvoiceError(
+                    f"记录 #{row['id']} 刚刚被改动（已归档、已关联报销单或已改判类型），"
+                    "请刷新后重试"
+                )
+            is_non_invoice = row["invoice_type"] in NON_INVOICE_TYPES
+            _audit_warning(
+                connection,
+                row["id"],
+                DELETE_FIELD,
+                "在池中",
+                "删除（移出发票池）"
+                if is_non_invoice
+                else f"删除已识别发票（{row['invoice_type']}，移出发票池）",
+                stamp,
+            )
+    return DeleteResult(deleted_ids=tuple(ids))
 
 
 def _linked_report_months(

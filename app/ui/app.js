@@ -29,6 +29,7 @@ createApp({
         search: '',
         unlinked_only: false,
         unrecognized_only: false,
+        itinerary_only: false,
         include_review: true,
         date_from: '',
         date_to: '',
@@ -41,6 +42,7 @@ createApp({
         review_count: 0,
         linked_count: 0,
         missing_amount_count: 0,
+        itinerary_count: 0,
       },
       invoicesLoading: false,
       selected: [],
@@ -71,6 +73,7 @@ createApp({
         review: '复核',
         warning: '警告',
         archive: '归档',
+        delete: '删除',
         conflict: '重复票',
       },
       poolVisible: true,
@@ -556,6 +559,7 @@ createApp({
         search: '',
         unlinked_only: false,
         unrecognized_only: false,
+        itinerary_only: false,
         include_review: true,
         date_from: '',
         date_to: '',
@@ -570,6 +574,7 @@ createApp({
         search: this.filters.search,
         unlinked_only: this.filters.unlinked_only,
         unrecognized_only: this.filters.unrecognized_only,
+        itinerary_only: this.filters.itinerary_only,
         include_review: this.filters.include_review,
         date_from: this.filters.date_from,
         date_to: this.filters.date_to,
@@ -744,7 +749,8 @@ createApp({
         if (data.skipped) {
           parts.push(
             `跳过 ${data.skipped} 张（已关联 ${data.skipped_linked}、` +
-              `缺金额 ${data.skipped_missing_amount}、缺日期 ${data.skipped_missing_date}）`
+              `缺金额 ${data.skipped_missing_amount}、缺日期 ${data.skipped_missing_date}、` +
+              `非发票 ${data.skipped_non_invoice || 0}）`
           );
         }
         this.notify(parts.join('；'), data.added ? 'success' : 'error', 7000);
@@ -1265,7 +1271,9 @@ createApp({
           review_count: dash.review_count,
           missing_amount_count: dash.missing_amount_count,
           categories: dash.categories,
-          unlinked_ids: unlinked.rows.map((row) => row.id),
+          unlinked_ids: unlinked.rows
+            .filter((row) => row.invoice_type !== 'itinerary')
+            .map((row) => row.id),
         };
       } catch (error) {
         this.wizardStats = { ...this.wizardStats, loading: false };
@@ -1334,7 +1342,8 @@ createApp({
           parts.push(
             `跳过 ${skipped.skipped} 张（已关联 ${skipped.skipped_linked}、` +
               `缺金额 ${skipped.skipped_missing_amount}、` +
-              `缺日期 ${skipped.skipped_missing_date}）`
+              `缺日期 ${skipped.skipped_missing_date}、` +
+              `非发票 ${skipped.skipped_non_invoice || 0}）`
           );
         }
         this.notify(parts.join('；'), 'success', 9000);
@@ -2117,6 +2126,123 @@ createApp({
       } finally {
         this.previewSaving = false;
       }
+    },
+
+    async deletePreviewInvoice() {
+      if (!this.preview || this.previewSaving || !!this.busy) return;
+      if (this.preview.invoice.linked) {
+        this.notify('已关联报销单，请先从报销单移除再删除。', 'error', 6000);
+        return;
+      }
+      if (this.previewDirty) {
+        this.notify('当前发票有未保存的修正，请先保存或放弃后再删除。', 'error');
+        return;
+      }
+      const invoice = this.preview.invoice;
+      const nonInvoice = this.isNonInvoice(invoice);
+      const confirmed = window.confirm(
+        `删除 #${invoice.id}（${invoice.type_label}${invoice.amount ? ' · ¥' + invoice.amount : ''}）？\n\n` +
+          '只从本机发票池移出这条记录，不改动源 PDF 文件；' +
+          '之后可在「更多 → 重复票审查…」的已归档中恢复。'
+      );
+      if (!confirmed) return;
+      if (
+        !nonInvoice &&
+        !window.confirm(
+          `#${invoice.id} 是已识别发票（${invoice.type_label}），确定删除？`
+        )
+      ) {
+        return;
+      }
+      this.previewSaving = true;
+      try {
+        await this.call('delete_invoices', [invoice.id], !nonInvoice);
+        this.preview = null;
+        this.previewForm = null;
+        this.invoiceEdits = [];
+        this.selected = this.selected.filter((id) => id !== invoice.id);
+        await this.refreshInvoices(false);
+        await this.reloadBootstrap();
+        await this.dropFromReviewQueue(invoice);
+        this.notify(
+          `已删除 #${invoice.id}，可在「重复票审查 → 已归档」中恢复。`,
+          'success',
+          7000
+        );
+      } catch (error) {
+        /* call() already surfaced the message */
+      } finally {
+        this.previewSaving = false;
+      }
+    },
+
+    isNonInvoice(invoice) {
+      return ['itinerary', 'unknown', 'scanned', 'error'].includes(
+        invoice.invoice_type
+      );
+    },
+
+    async deleteSelectedInvoices() {
+      const ids = [...this.selected];
+      if (!ids.length || !!this.busy) return;
+      const nonInvoice = this.invoices.filter(
+        (row) => ids.includes(row.id) && this.isNonInvoice(row)
+      ).length;
+      const invoiceCount = ids.length - nonInvoice;
+      const breakdown = invoiceCount
+        ? `含已识别发票 ${invoiceCount} 张、行程单等非发票 ${nonInvoice} 张`
+        : `均为行程单等非发票记录 ${nonInvoice} 张`;
+      const confirmed = window.confirm(
+        `删除所选的 ${ids.length} 条记录（${breakdown}）？\n\n` +
+          '只从本机发票池移出这些记录，不改动源 PDF 文件；' +
+          '之后可在「更多 → 重复票审查…」的已归档中恢复。'
+      );
+      if (!confirmed) return;
+      if (
+        invoiceCount &&
+        !window.confirm(
+          `所选包含 ${invoiceCount} 张已识别发票，确定一并删除？`
+        )
+      ) {
+        return;
+      }
+      this.busy = '正在删除所选记录…';
+      try {
+        const data = await this.call('delete_invoices', ids, invoiceCount > 0);
+        const deleted = data.deleted_ids || [];
+        this.selected = [];
+        if (this.preview && deleted.includes(this.preview.invoice.id)) {
+          this.preview = null;
+          this.previewForm = null;
+          this.invoiceEdits = [];
+        }
+        if (this.reviewQueue) {
+          this.reviewQueue = this.reviewQueue.filter(
+            (row) => !deleted.includes(row.id)
+          );
+        }
+        await this.refreshInvoices(false);
+        await this.reloadBootstrap();
+        this.notify(
+          `已删除 ${deleted.length} 条记录，可在「重复票审查 → 已归档」中恢复。`,
+          'success',
+          7000
+        );
+      } catch (error) {
+        /* call() already surfaced the message */
+      } finally {
+        this.busy = '';
+      }
+    },
+
+    async dropFromReviewQueue(invoice) {
+      const queue = this.reviewQueue;
+      if (!queue) return;
+      const index = queue.findIndex((row) => row.id === invoice.id);
+      if (index >= 0) queue.splice(index, 1);
+      if (!queue.length) return;
+      const next = queue[Math.min(Math.max(index, 0), queue.length - 1)];
+      await this.openPreview(next);
     },
 
     async stepPreview(delta) {

@@ -545,3 +545,52 @@ def test_export_write_failure_is_reported_without_paths(
     for name, original in before.items():
         assert digest(output / name) == original
     assert list(output.glob("*.tmp")) == []
+
+
+def test_export_excludes_itineraries_from_excel_print_and_group_pdfs(
+    tmp_path: Path, capsys
+) -> None:
+    from app.core.group_pdf import GROUP_DIRNAME
+
+    folder = tmp_path / "2020年12月"
+    write_invoice(folder, "a.pdf")
+    make_pdf(
+        folder,
+        [
+            (162, 30, "示例出行—打车——行程单"),
+            (45, 70, "申请时间：2020-12-23"),
+            (45, 90, "行程人手机号：000-0000-0000"),
+            (45, 110, "共计1单行程，合计11.11元"),
+            (45, 140, "上车时间 2020-12-01 08:30"),
+        ],
+        name="trip.pdf",
+    )
+    database = tmp_path / "pool.db"
+    assert main(["import", str(folder), "--db", str(database)]) == 0
+    capsys.readouterr()
+    output = tmp_path / "export"
+
+    assert main(["export", "--db", str(database), "--out", str(output)]) == 0
+    captured = capsys.readouterr()
+    assert "已导出 1 张发票" in captured.out
+    assert "合计 1,060.00 元" in captured.out
+
+    detail = load_workbook(output / EXCEL_FILENAME)["发票明细"]
+    names = [
+        detail.cell(row=row, column=15).value
+        for row in range(2, detail.max_row + 1)
+        if detail.cell(row=row, column=15).value
+    ]
+    assert names == ["a.pdf"]
+
+    with fitz.open(output / PRINT_FILENAME) as document:
+        assert document.page_count == 1
+    merged = [
+        path
+        for path in (output / GROUP_DIRNAME).rglob("*.pdf")
+        if path.name.startswith("总合并")
+    ]
+    assert merged
+    for path in merged:
+        with fitz.open(path) as document:
+            assert document.page_count == 1
