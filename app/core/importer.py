@@ -232,30 +232,35 @@ def _retry_unrecognized_duplicates(
 def _restore_archived_duplicates(
     connection: sqlite3.Connection,
     restore_ids: tuple[int, ...],
-    *,
-    cancel: threading.Event | None = None,
-) -> tuple[int, bool]:
+    hashes: set[str] | frozenset[str],
+) -> int:
     """Bring deleted/archived rows back when their file is imported again.
 
-    Each row goes through ``invoices.restore_invoice`` so the restore is
-    audited and a same-number conflict re-enters review. A row that changed
-    since the preflight (already restored elsewhere, re-linked) is skipped
-    instead of failing the whole job. Returns ``(restored, cancelled)``.
+    Each row is re-checked against the preflight hashes and archive state
+    (the row may have changed since the preflight) and then goes through
+    ``invoices.restore_invoice`` so the restore is audited and a same-number
+    conflict re-enters review. A changed row is skipped instead of failing
+    the whole job. Callers invoke this only for a non-cancelled job, so the
+    restore either runs to the end or does not start.
     """
-    if not restore_ids:
-        return 0, False
+    if not restore_ids or not hashes:
+        return 0
     from app.core import invoices  # local import avoids a module cycle
 
     restored = 0
     for invoice_id in restore_ids:
-        if cancel is not None and cancel.is_set():
-            return restored, True
+        row = connection.execute(
+            "SELECT archived_at, file_sha256 FROM invoices WHERE id = ?",
+            (invoice_id,),
+        ).fetchone()
+        if row is None or not row["archived_at"] or row["file_sha256"] not in hashes:
+            continue
         try:
             invoices.restore_invoice(connection, invoice_id)
         except invoices.InvoiceError:
             continue
         restored += 1
-    return restored, False
+    return restored
 
 
 def _ocr_available() -> bool:
@@ -339,8 +344,10 @@ def execute_plan(
     reports ``cancelled`` instead of undoing a finished import.
 
     ``restore_archived`` brings the plan's deleted/archived duplicates back
-    into the pool (the confirmation dialog asks for this). It also runs after
-    the commit: a cancelled parse must not resurrect anything.
+    into the pool (the confirmation dialog asks for this). It runs after the
+    commit and only when the job was not cancelled: a cancelled parse or
+    reparse retry must not resurrect anything, and a started restore runs to
+    the end instead of stopping halfway.
     """
 
     def notify(stage: str, done: int, total: int, name: str = "") -> None:
@@ -360,11 +367,11 @@ def execute_plan(
             cancel=cancel,
         )
         retry_cancelled = bool(retry and retry.cancelled)
+        cancelled = cancel is not None and cancel.is_set()
         restored = 0
-        restore_cancelled = False
-        if restore_archived and not retry_cancelled:
-            restored, restore_cancelled = _restore_archived_duplicates(
-                connection, plan.restore_ids, cancel=cancel
+        if restore_archived and not cancelled and not retry_cancelled:
+            restored = _restore_archived_duplicates(
+                connection, plan.restore_ids, plan.duplicate_hashes
             )
         return ImportSummary(
             batch_id=None,
@@ -382,7 +389,7 @@ def execute_plan(
             reparsed=retry.reparsed if retry else 0,
             reparse_failed=retry.failed if retry else 0,
             restored=restored,
-            cancelled=retry_cancelled or restore_cancelled,
+            cancelled=cancelled or retry_cancelled,
         )
 
     check_cancel()
@@ -503,10 +510,9 @@ def execute_plan(
         )
     retry_cancelled = bool(retry and retry.cancelled)
     restored = 0
-    restore_cancelled = False
     if restore_archived and not cancelled and not retry_cancelled:
-        restored, restore_cancelled = _restore_archived_duplicates(
-            connection, plan.restore_ids, cancel=cancel
+        restored = _restore_archived_duplicates(
+            connection, plan.restore_ids, plan.duplicate_hashes
         )
     return ImportSummary(
         batch_id=batch_id,
@@ -524,7 +530,7 @@ def execute_plan(
         reparsed=retry.reparsed if retry else 0,
         reparse_failed=retry.failed if retry else 0,
         restored=restored,
-        cancelled=cancelled or retry_cancelled or restore_cancelled,
+        cancelled=cancelled or retry_cancelled,
     )
 
 

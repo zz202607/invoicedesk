@@ -863,3 +863,48 @@ def test_cancel_stops_the_automatic_restore(tmp_path: Path) -> None:
         assert row["archived_at"] != ""
     finally:
         connection.close()
+
+
+def test_restore_skips_rows_whose_hash_no_longer_matches(tmp_path: Path) -> None:
+    folder = tmp_path / "december"
+    write_invoice(folder, "a.pdf", number="26502000000000000211")
+    write_invoice(folder, "b.pdf", number="26502000000000000212")
+    elsewhere = tmp_path / "elsewhere"
+    write_invoice(elsewhere, "c.pdf", number="26502000000000000213")
+
+    connection = db.connect(tmp_path / "invoices.db")
+    try:
+        import_folder(connection, folder)
+        import_folder(connection, elsewhere)
+        ids = {
+            row["invoice_number"]: row["id"]
+            for row in connection.execute("SELECT id, invoice_number FROM invoices")
+        }
+        outside_sha = connection.execute(
+            "SELECT file_sha256 FROM invoices WHERE id = ?",
+            (ids["26502000000000000213"],),
+        ).fetchone()[0]
+        invoices.delete_invoices(connection, list(ids.values()), allow_invoices=True)
+
+        plan = importer.plan_import(connection, folder)
+        assert set(plan.restore_ids) == {
+            ids["26502000000000000211"],
+            ids["26502000000000000212"],
+        }
+        # The row changed after the preflight: its hash no longer belongs to
+        # any file seen in this folder, so it must not be restored.
+        connection.execute(
+            "UPDATE invoices SET file_sha256 = ?, page_index = 99 WHERE id = ?",
+            (outside_sha, ids["26502000000000000211"]),
+        )
+        connection.commit()
+
+        summary = importer.execute_plan(connection, plan, restore_archived=True)
+        assert summary.restored == 1
+        archived = dict(
+            connection.execute("SELECT id, archived_at FROM invoices").fetchall()
+        )
+        assert archived[ids["26502000000000000211"]] != ""
+        assert archived[ids["26502000000000000212"]] == ""
+    finally:
+        connection.close()
