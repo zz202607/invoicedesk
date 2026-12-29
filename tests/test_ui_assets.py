@@ -240,6 +240,22 @@ def test_import_modal_offers_recent_folders() -> None:
     assert "openImportModal" in script
 
 
+def test_reimport_restores_deleted_records_from_the_confirmation() -> None:
+    html = (UI / "index.html").read_text(encoding="utf-8")
+    script = (UI / "app.js").read_text(encoding="utf-8")
+    # A zero-new-file folder with archived rows is no longer a dead end: the
+    # confirmation offers the restore, and new-file imports can opt in.
+    assert "restore_candidates" in html
+    assert "restore_candidates" in script
+    assert "importRestore" in html
+    assert "importRestore" in script
+    assert "已删除/已归档记录" in html
+    assert "已恢复" in script
+    # The confirmation choice reaches the bridge as the 4th import_start arg.
+    assert "!!restore" in script
+    assert "plan.new_files ? this.importRestore : true" in script
+
+
 def test_report_header_fields_offer_remembered_values() -> None:
     html = (UI / "index.html").read_text(encoding="utf-8")
     script = (UI / "app.js").read_text(encoding="utf-8")

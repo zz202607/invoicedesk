@@ -103,6 +103,7 @@ createApp({
       showImportModal: false,
       importForm: { path: '', label: '' },
       importPlan: null,
+      importRestore: false,
       importProgress: {
         active: false,
         stage: '',
@@ -980,11 +981,13 @@ createApp({
       const recent = this.boot.recent_import_paths || [];
       this.importForm = { path: recent.length ? recent[0] : '', label: '' };
       this.importPlan = null;
+      this.importRestore = false;
       this.showImportModal = true;
     },
 
     resetImportPlan() {
       this.importPlan = null;
+      this.importRestore = false;
     },
 
     folderName(path) {
@@ -1006,12 +1009,13 @@ createApp({
       }
     },
 
-    async runImportJob(path, label, token) {
+    async runImportJob(path, label, token, restore) {
       const started = await this.call(
         'import_start',
         path || '',
         label || '',
-        token || ''
+        token || '',
+        !!restore
       );
       const jobId = started.job_id;
       this.importProgress = {
@@ -1061,8 +1065,8 @@ createApp({
       return state.summary;
     },
 
-    async runImport(path, label, token) {
-      const data = await this.runImportJob(path, label, token);
+    async runImport(path, label, token, restore) {
+      const data = await this.runImportJob(path, label, token, restore);
       if (!data) return null;
       this.unrecognizedDismissed = false;
       await this.reloadBootstrap();
@@ -1077,10 +1081,26 @@ createApp({
     },
 
     importMessage(data) {
+      if (!data.invoices_imported && data.restored) {
+        let restored = `已恢复 ${data.restored} 条已删除/已归档记录到发票池。`;
+        if (data.reparsed) {
+          restored += `已自动补识别旧记录 ${data.reparsed} 张。`;
+        }
+        if (data.reparse_failed) {
+          restored += `仍有 ${data.reparse_failed} 张未识别，可在顶部提示条重试。`;
+        }
+        if (data.cancelled) {
+          restored += '已提前停止补识别。';
+        }
+        return restored;
+      }
       let message =
         `导入完成：新增 ${data.invoices_imported} 张，` +
         `重复 ${data.invoices_duplicate}，冲突 ${data.invoices_conflict}，` +
         `待确认 ${data.needs_review}，合计 ¥${data.amount}。`;
+      if (data.restored) {
+        message += `已恢复已删除/已归档记录 ${data.restored} 条。`;
+      }
       if (data.cancelled) {
         message += '已提前停止补识别。';
       }
@@ -1105,7 +1125,11 @@ createApp({
           this.importForm.path,
           this.importForm.label
         );
-        if (!plan.new_files && !plan.reparse_candidates) {
+        if (
+          !plan.new_files &&
+          !plan.reparse_candidates &&
+          !plan.restore_candidates
+        ) {
           this.notify(
             '没有新发票，也没有可补识别的旧记录；源文件不会被修改。',
             'info',
@@ -1113,6 +1137,7 @@ createApp({
           );
           return;
         }
+        this.importRestore = false;
         this.importPlan = plan;
       } catch (error) {
         /* surfaced already */
@@ -1124,12 +1149,16 @@ createApp({
     async confirmImport() {
       const plan = this.importPlan;
       if (!plan) return;
+      // With no new files the restore is the whole point of the confirmation,
+      // so it always runs; alongside new files it is an explicit opt-in.
+      const restore = plan.new_files ? this.importRestore : true;
       this.busy = '正在导入发票…';
       try {
         const data = await this.runImport(
           this.importForm.path,
           this.importForm.label,
-          plan.token
+          plan.token,
+          restore
         );
         if (!data) return;
         this.showImportModal = false;
@@ -1138,6 +1167,7 @@ createApp({
         /* surfaced already */
       } finally {
         this.importPlan = null;
+        this.importRestore = false;
         this.busy = '';
       }
     },

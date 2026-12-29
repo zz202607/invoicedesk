@@ -1107,6 +1107,48 @@ def test_import_preflight_and_background_job(api: Api, tmp_path: Path) -> None:
     assert "预检" in again["error"]
 
 
+def test_reimport_can_restore_deleted_records(api: Api, tmp_path: Path) -> None:
+    folder = tmp_path / "december"
+    folder.mkdir()
+    make_pdf(folder, full_digital_lines(), name="a.pdf")
+    first = api.import_folder(str(folder))
+    assert first["ok"] is True, first
+    connection = db.connect(tmp_path / "workbench.db")
+    try:
+        invoice_id = connection.execute("SELECT id FROM invoices").fetchone()[0]
+    finally:
+        connection.close()
+    deleted = api.delete_invoices([invoice_id], True)
+    assert deleted["ok"] is True, deleted
+
+    planned = api.import_preflight(str(folder))
+    assert planned["ok"] is True, planned
+    plan = planned["data"]
+    assert plan["new_files"] == 0
+    assert plan["reparse_candidates"] == 0
+    assert plan["restore_candidates"] == 1
+
+    # Without the explicit restore choice the record stays archived.
+    started = api.import_start("", "", plan["token"])
+    assert started["ok"] is True, started
+    state = _wait_import(api, started["data"]["job_id"])
+    assert state["status"] == "done", state
+    assert state["summary"]["restored"] == 0
+    assert api.list_invoices({"include_review": True})["data"]["rows"] == []
+
+    planned = api.import_preflight(str(folder))
+    plan = planned["data"]
+    started = api.import_start("", "", plan["token"], True)
+    assert started["ok"] is True, started
+    state = _wait_import(api, started["data"]["job_id"])
+    assert state["status"] == "done", state
+    assert state["summary"]["restored"] == 1
+    assert state["summary"]["invoices_imported"] == 0
+    rows = api.list_invoices({"include_review": True})["data"]["rows"]
+    assert [row["id"] for row in rows] == [invoice_id]
+    assert api.list_conflicts()["data"]["archived"] == []
+
+
 def test_import_cancel_rolls_back_and_is_reported(
     api: Api, tmp_path: Path, monkeypatch
 ) -> None:
@@ -1114,7 +1156,9 @@ def test_import_cancel_rolls_back_and_is_reported(
     folder.mkdir()
     make_pdf(folder, full_digital_lines(), name="a.pdf")
 
-    def slow_execute(connection, plan, *, progress=None, cancel=None):
+    def slow_execute(
+        connection, plan, *, progress=None, cancel=None, restore_archived=False
+    ):
         while not cancel.is_set():
             time.sleep(0.01)
         raise api_module.importer.ImportCancelled("cancelled")

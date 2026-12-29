@@ -9,7 +9,7 @@ from pathlib import Path
 import fitz
 import pytest
 
-from app.core import db, importer, learning
+from app.core import db, importer, invoices, learning
 from app.core.importer import CONFLICT_WARNING, import_folder, sha256_file
 from tests.pdf_factory import full_digital_lines, make_pdf, make_pdf_pages
 
@@ -678,5 +678,188 @@ def test_import_counts_invoice_and_itinerary_separately(tmp_path: Path) -> None:
         assert itinerary["needs_review"] == 0
         assert itinerary["category"] == "差旅费"
         assert itinerary["amount_total_cents"] == 1111
+    finally:
+        connection.close()
+
+
+def test_plan_offers_deleted_duplicates_for_restore(tmp_path: Path) -> None:
+    folder = tmp_path / "december"
+    write_invoice(folder, "a.pdf")
+
+    connection = db.connect(tmp_path / "invoices.db")
+    try:
+        import_folder(connection, folder)
+        invoice_id = connection.execute("SELECT id FROM invoices").fetchone()[0]
+        invoices.delete_invoices(connection, [invoice_id], allow_invoices=True)
+
+        plan = importer.plan_import(connection, folder)
+        assert plan.new_files == 0
+        assert plan.reparse_candidates == 0
+        assert plan.restore_ids == (invoice_id,)
+
+        summary = importer.execute_plan(connection, plan, restore_archived=True)
+        assert summary.batch_id is None
+        assert summary.files_imported == 0
+        assert summary.restored == 1
+        assert summary.cancelled is False
+        row = connection.execute(
+            "SELECT archived_at FROM invoices WHERE id = ?", (invoice_id,)
+        ).fetchone()
+        assert row["archived_at"] == ""
+        restored_audit = connection.execute(
+            "SELECT new_value FROM invoice_edits WHERE invoice_id = ?"
+            " AND field = 'archive' ORDER BY id DESC LIMIT 1",
+            (invoice_id,),
+        ).fetchone()
+        assert restored_audit is not None
+        assert "恢复为有效发票" in restored_audit["new_value"]
+        assert connection.execute("SELECT COUNT(*) FROM batches").fetchone()[0] == 1
+    finally:
+        connection.close()
+
+
+def test_plan_restore_is_opt_in(tmp_path: Path) -> None:
+    folder = tmp_path / "december"
+    write_invoice(folder, "a.pdf")
+
+    connection = db.connect(tmp_path / "invoices.db")
+    try:
+        import_folder(connection, folder)
+        invoice_id = connection.execute("SELECT id FROM invoices").fetchone()[0]
+        invoices.delete_invoices(connection, [invoice_id], allow_invoices=True)
+
+        plan = importer.plan_import(connection, folder)
+        summary = importer.execute_plan(connection, plan)
+        assert summary.restored == 0
+        row = connection.execute(
+            "SELECT archived_at FROM invoices WHERE id = ?", (invoice_id,)
+        ).fetchone()
+        assert row["archived_at"] != ""
+    finally:
+        connection.close()
+
+
+def test_restore_runs_alongside_new_files(tmp_path: Path) -> None:
+    folder = tmp_path / "december"
+    write_invoice(folder, "a.pdf", number="26502000000000000101")
+    write_invoice(folder, "b.pdf", number="26502000000000000102")
+
+    connection = db.connect(tmp_path / "invoices.db")
+    try:
+        import_folder(connection, folder)
+        old_id = connection.execute("SELECT MIN(id) FROM invoices").fetchone()[0]
+        invoices.delete_invoices(connection, [old_id], allow_invoices=True)
+        write_invoice(folder, "c.pdf", number="26502000000000000103")
+
+        plan = importer.plan_import(connection, folder)
+        assert plan.new_files == 1
+        assert plan.restore_ids == (old_id,)
+
+        summary = importer.execute_plan(connection, plan, restore_archived=True)
+        assert summary.batch_id is not None
+        assert summary.invoices_imported == 1
+        assert summary.restored == 1
+        active = connection.execute(
+            "SELECT COUNT(*) FROM invoices WHERE archived_at = ''"
+        ).fetchone()[0]
+        assert active == 3
+    finally:
+        connection.close()
+
+
+def test_restore_flags_a_same_number_conflict(tmp_path: Path) -> None:
+    folder = tmp_path / "december"
+    write_invoice(folder, "a.pdf", number="26502000000000000111", seller="示例甲酒店")
+
+    connection = db.connect(tmp_path / "invoices.db")
+    try:
+        import_folder(connection, folder)
+        old_id = connection.execute("SELECT id FROM invoices").fetchone()[0]
+        invoices.delete_invoices(connection, [old_id], allow_invoices=True)
+        other = tmp_path / "other"
+        write_invoice(other, "b.pdf", number="26502000000000000111", seller="示例丙酒店")
+        import_folder(connection, other)
+        new_id = connection.execute("SELECT MAX(id) FROM invoices").fetchone()[0]
+
+        plan = importer.plan_import(connection, folder)
+        assert plan.restore_ids == (old_id,)
+        summary = importer.execute_plan(connection, plan, restore_archived=True)
+        assert summary.restored == 1
+        rows = connection.execute(
+            "SELECT warnings, needs_review FROM invoices WHERE id IN (?, ?)",
+            (old_id, new_id),
+        ).fetchall()
+        assert len(rows) == 2
+        for row in rows:
+            assert row["needs_review"] == 1
+            assert CONFLICT_WARNING in json.loads(row["warnings"])
+    finally:
+        connection.close()
+
+
+def test_restore_skips_rows_restored_since_preflight(tmp_path: Path) -> None:
+    folder = tmp_path / "december"
+    write_invoice(folder, "a.pdf")
+
+    connection = db.connect(tmp_path / "invoices.db")
+    try:
+        import_folder(connection, folder)
+        invoice_id = connection.execute("SELECT id FROM invoices").fetchone()[0]
+        invoices.delete_invoices(connection, [invoice_id], allow_invoices=True)
+
+        plan = importer.plan_import(connection, folder)
+        assert plan.restore_ids == (invoice_id,)
+        invoices.restore_invoice(connection, invoice_id)
+        summary = importer.execute_plan(connection, plan, restore_archived=True)
+        assert summary.restored == 0
+        row = connection.execute(
+            "SELECT archived_at FROM invoices WHERE id = ?", (invoice_id,)
+        ).fetchone()
+        assert row["archived_at"] == ""
+    finally:
+        connection.close()
+
+
+def test_conflict_archived_duplicates_are_offered_too(tmp_path: Path) -> None:
+    folder = tmp_path / "december"
+    write_invoice(folder, "a.pdf", number="26502000000000000201", seller="示例甲酒店")
+    write_invoice(folder, "b.pdf", number="26502000000000000201", seller="示例乙酒店")
+
+    connection = db.connect(tmp_path / "invoices.db")
+    try:
+        import_folder(connection, folder)
+        keep_id, other_id = [
+            row[0] for row in connection.execute("SELECT id FROM invoices ORDER BY id")
+        ]
+        invoices.resolve_conflicts(connection, keep_id, [other_id])
+
+        plan = importer.plan_import(connection, folder)
+        assert plan.restore_ids == (other_id,)
+    finally:
+        connection.close()
+
+
+def test_cancel_stops_the_automatic_restore(tmp_path: Path) -> None:
+    folder = tmp_path / "december"
+    write_invoice(folder, "a.pdf")
+
+    connection = db.connect(tmp_path / "invoices.db")
+    try:
+        import_folder(connection, folder)
+        invoice_id = connection.execute("SELECT id FROM invoices").fetchone()[0]
+        invoices.delete_invoices(connection, [invoice_id], allow_invoices=True)
+
+        plan = importer.plan_import(connection, folder)
+        cancel = threading.Event()
+        cancel.set()
+        summary = importer.execute_plan(
+            connection, plan, restore_archived=True, cancel=cancel
+        )
+        assert summary.restored == 0
+        assert summary.cancelled is True
+        row = connection.execute(
+            "SELECT archived_at FROM invoices WHERE id = ?", (invoice_id,)
+        ).fetchone()
+        assert row["archived_at"] != ""
     finally:
         connection.close()

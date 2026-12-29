@@ -850,9 +850,13 @@
       <div class="modal">
         <template v-if="importPlan">
           <h2>确认导入</h2>
-          <p>
+          <p v-if="importPlan.new_files">
             <b>「{{ importPlan.label }}」</b>：将导入 <b>{{ importPlan.new_files }}</b> 张新发票，
             自动跳过重复 <b>{{ importPlan.duplicate_files }}</b> 张。
+          </p>
+          <p v-else>
+            <b>「{{ importPlan.label }}」</b>：没有新发票
+            （<b>{{ importPlan.duplicate_files }}</b> 张文件都已导入过）。
           </p>
           <p v-if="importPlan.ocr_pages">
             其中约 <b>{{ importPlan.ocr_pages }}</b> 页没有文本层，将用本机 OCR 识别，可能需要几分钟。
@@ -860,6 +864,13 @@
           <p v-if="importPlan.reparse_candidates">
             另有 <b>{{ importPlan.reparse_candidates }}</b> 张旧扫描记录会自动补识别。
           </p>
+          <p v-if="importPlan.restore_candidates && !importPlan.new_files">
+            该文件夹有 <b>{{ importPlan.restore_candidates }}</b> 条已删除/已归档记录，确认后将恢复到发票池。
+          </p>
+          <label v-if="importPlan.restore_candidates && importPlan.new_files" class="check">
+            <input type="checkbox" v-model="importRestore">
+            同时恢复 <b>{{ importPlan.restore_candidates }}</b> 条已删除/已归档记录到发票池
+          </label>
           <p v-if="importPlan.export_dir_preview">
             导出成果将保存到：<b>{{ importPlan.export_dir_preview }}</b>
           </p>
@@ -876,7 +887,8 @@
         <template v-else>
           <h2>导入发票</h2>
           <p class="muted">
-            选择包含 PDF 发票的文件夹。已导入的文件会按内容自动跳过，源文件不会被修改。<br>
+            选择包含 PDF 发票的文件夹。已导入的文件会按内容自动跳过；
+            已删除/已归档的记录可在确认框中恢复，源文件不会被修改。<br>
             旧版导入的扫描件如果还没识别，再次导入同一文件夹会自动补识别，不用手动处理。<br>
             也可以直接粘贴路径：在资源管理器里选中文件夹，按 Shift + 右键 →「复制为路径」。<br>
             图片/扫描发票会用本机 OCR 识别，张数多时可能需要几分钟，请耐心等待。
