@@ -548,3 +548,13 @@ def test_archived_records_refuse_the_whole_from_invoices_batch(connection) -> No
     with pytest.raises(ReportError, match="不存在"):
         reports.add_lines_from_invoices(connection, report_id, [archived, normal])
     assert reports.report_lines(connection, report_id) == []
+
+
+def test_reject_non_invoices_ignores_empty_ids(connection) -> None:
+    report_id = make_report(connection)
+    add_line(connection, report_id)
+    assert reports._reject_non_invoices(connection, []) is None
+    with pytest.raises(ReportError, match="至少需要一张发票"):
+        reports.link_invoices(connection, report_id, 1, [])
+    with pytest.raises(ReportError, match="至少需要一张发票"):
+        reports.add_lines_from_invoices(connection, report_id, [])

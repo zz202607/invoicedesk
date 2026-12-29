@@ -437,6 +437,8 @@ def _ensure_invoices_exist(connection: sqlite3.Connection, ids: Sequence[int]) -
 
 def _reject_non_invoices(connection: sqlite3.Connection, ids: Sequence[int]) -> None:
     """Refuse to attach a non-invoice document (行程单) as invoice evidence."""
+    if not ids:
+        return
     placeholders = ",".join("?" for _ in ids)
     blocked = [
         row["id"]
