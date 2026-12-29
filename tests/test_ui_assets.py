@@ -8,8 +8,6 @@ import shutil
 import subprocess
 from pathlib import Path
 
-import pytest
-
 ROOT = Path(__file__).resolve().parents[1]
 UI = ROOT / "app" / "ui"
 
@@ -246,17 +244,37 @@ def test_import_modal_offers_recent_folders() -> None:
 
 
 def _extract_method(script: str, signature: str) -> str:
-    """Return a method's exact source, balancing braces, for a node harness."""
-    start = script.index(signature)
-    depth = 0
-    for pos in range(script.index("{", start), len(script)):
-        if script[pos] == "{":
-            depth += 1
-        elif script[pos] == "}":
-            depth -= 1
-            if depth == 0:
-                return signature + script[script.index("{", start) : pos + 1]
-    raise AssertionError(f"unbalanced method: {signature}")
+    """Return a method's source bounded by its 4-space-indented closing brace.
+
+    Vue option methods live at one indentation level, so the first line that
+    is exactly ``    },`` after the signature ends the method — no brace
+    counting, so braces inside strings or template literals cannot confuse it.
+    """
+    lines = script.splitlines()
+    start = next(
+        index
+        for index, line in enumerate(lines)
+        if line.strip().startswith(signature)
+    )
+    for end in range(start + 1, len(lines)):
+        if lines[end] == "    },":
+            block = lines[start : end + 1]
+            block[-1] = block[-1].rstrip(",")
+            return "\n".join(block)
+    raise AssertionError(f"method not found: {signature}")
+
+
+def _run_node(program: str):
+    node = shutil.which("node")
+    assert node is not None, "node is required for the UI behaviour tests"
+    completed = subprocess.run(
+        [node, "-e", program],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    return json.loads(completed.stdout)
 
 
 def test_reimport_restores_deleted_records_from_the_confirmation() -> None:
@@ -276,9 +294,6 @@ def test_reimport_restores_deleted_records_from_the_confirmation() -> None:
 
 
 def test_import_message_covers_restore_outcomes() -> None:
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("node is not installed")
     script = (UI / "app.js").read_text(encoding="utf-8")
     method = _extract_method(script, "importMessage(data)")
     cases = [
@@ -302,19 +317,11 @@ def test_import_message_covers_restore_outcomes() -> None:
         {"invoices_imported": 0, "restored": 0},
         {"invoices_imported": 1, "restored": 2, "restore_failed": 1},
     ]
-    program = (
+    messages = _run_node(
         f"function {method}\n"
         f"const cases = {json.dumps(cases, ensure_ascii=False)};\n"
         "console.log(JSON.stringify(cases.map((c) => importMessage(c))));\n"
     )
-    completed = subprocess.run(
-        [node, "-e", program],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=True,
-    )
-    messages = json.loads(completed.stdout)
     assert messages[0] == "已恢复 3 条已删除/已归档记录到发票池。"
     assert messages[1].startswith("导入完成：新增 2 张")
     assert "已恢复已删除/已归档记录 4 条" in messages[1]
@@ -326,6 +333,35 @@ def test_import_message_covers_restore_outcomes() -> None:
     assert messages[4].startswith("导入完成：新增 0 张")
     assert "已恢复" not in messages[4]
     assert "有 1 条未能恢复" in messages[5]
+
+
+def test_import_confirmation_gating_covers_restore() -> None:
+    script = (UI / "app.js").read_text(encoding="utf-8")
+    work = _extract_method(script, "hasImportWork(plan)")
+    choice = _extract_method(script, "restoreChoice(plan, optIn)")
+    result = _run_node(
+        f"function {work}\nfunction {choice}\n"
+        "const plans = [\n"
+        "  {new_files: 0, reparse_candidates: 0, restore_candidates: 3},\n"
+        "  {new_files: 0, reparse_candidates: 0, restore_candidates: 0},\n"
+        "  {new_files: 0, reparse_candidates: 2, restore_candidates: 0},\n"
+        "  {new_files: 2, reparse_candidates: 0, restore_candidates: 3},\n"
+        "];\n"
+        "console.log(JSON.stringify({\n"
+        "  work: plans.map((plan) => hasImportWork(plan)),\n"
+        "  choices: [\n"
+        "    restoreChoice(plans[0], false),\n"
+        "    restoreChoice(plans[3], false),\n"
+        "    restoreChoice(plans[3], true),\n"
+        "    restoreChoice(plans[1], false),\n"
+        "  ],\n"
+        "}));\n"
+    )
+    # A restore-only folder is no longer refused; a truly empty one still is.
+    assert result["work"] == [True, False, True, True]
+    # No new files: the restore is the whole action. With new files it only
+    # happens when the opt-in checkbox was ticked.
+    assert result["choices"] == [True, False, True, True]
 
 
 def test_report_header_fields_offer_remembered_values() -> None:

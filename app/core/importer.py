@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+import sys
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -260,9 +261,12 @@ def _restore_archived_duplicates(
     the whole job. Callers invoke this only for a non-cancelled job, so the
     restore either runs to the end or does not start.
 
-    Returns ``(restored, failed)``. A restore that raises unexpectedly is
-    counted and skipped: the import itself already committed, so it must not
-    turn into a failed job with a half-applied state.
+    Returns ``(restored, failed)``. ``InvoiceError`` means the row changed
+    since the preflight (restored elsewhere, removed, re-linked): it is a
+    benign skip, logged to stderr and not counted as a failure. Any other
+    exception is counted and skipped too — the import itself already
+    committed, so it must not turn into a failed job with a half-applied
+    state.
     """
     if not restore_ids or not hashes:
         return 0, 0
@@ -278,9 +282,15 @@ def _restore_archived_duplicates(
             continue
         try:
             invoices.restore_invoice(connection, invoice_id)
-        except invoices.InvoiceError:
+        except invoices.InvoiceError as exc:
+            # changed since the preflight (already restored, re-linked, ...)
+            print(f"[importer] restore skipped #{invoice_id}: {exc}", file=sys.stderr)
             continue
-        except Exception:  # noqa: BLE001 - keep the committed import reportable
+        except Exception as exc:  # noqa: BLE001 - keep the committed import reportable
+            print(
+                f"[importer] restore failed #{invoice_id}: {type(exc).__name__}",
+                file=sys.stderr,
+            )
             failed += 1
             continue
         restored += 1

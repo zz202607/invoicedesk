@@ -1080,6 +1080,22 @@ createApp({
       return data;
     },
 
+    hasImportWork(plan) {
+      // A preflight with nothing to import, OCR-retry or restore is refused
+      // before the confirmation dialog opens.
+      return !!(
+        plan.new_files ||
+        plan.reparse_candidates ||
+        plan.restore_candidates
+      );
+    },
+
+    restoreChoice(plan, optIn) {
+      // With no new files the restore is the whole point of the confirmation,
+      // so it always runs; alongside new files it is an explicit opt-in.
+      return plan.new_files ? !!optIn : true;
+    },
+
     importMessage(data) {
       if (!data.invoices_imported && data.restored) {
         let restored = `已恢复 ${data.restored} 条已删除/已归档记录到发票池。`;
@@ -1131,11 +1147,7 @@ createApp({
           this.importForm.path,
           this.importForm.label
         );
-        if (
-          !plan.new_files &&
-          !plan.reparse_candidates &&
-          !plan.restore_candidates
-        ) {
+        if (!this.hasImportWork(plan)) {
           this.notify(
             '没有新发票，也没有可补识别的旧记录；源文件不会被修改。',
             'info',
@@ -1155,9 +1167,7 @@ createApp({
     async confirmImport() {
       const plan = this.importPlan;
       if (!plan) return;
-      // With no new files the restore is the whole point of the confirmation,
-      // so it always runs; alongside new files it is an explicit opt-in.
-      const restore = plan.new_files ? this.importRestore : true;
+      const restore = this.restoreChoice(plan, this.importRestore);
       this.busy = '正在导入发票…';
       try {
         const data = await this.runImport(

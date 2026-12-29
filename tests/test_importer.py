@@ -1110,3 +1110,118 @@ def test_restore_skips_missing_rows(tmp_path: Path) -> None:
         assert summary.restore_failed == 0
     finally:
         connection.close()
+
+
+def test_invoice_error_on_restore_is_skipped_and_logged(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    folder = tmp_path / "december"
+    write_invoice(folder, "a.pdf", number="26502000000000000341")
+    write_invoice(folder, "b.pdf", number="26502000000000000342")
+
+    connection = db.connect(tmp_path / "invoices.db")
+    try:
+        import_folder(connection, folder)
+        ids = [
+            row[0] for row in connection.execute("SELECT id FROM invoices ORDER BY id")
+        ]
+        invoices.delete_invoices(connection, ids, allow_invoices=True)
+
+        real_restore = invoices.restore_invoice
+
+        def refuse_first(conn, invoice_id, **kwargs):
+            if invoice_id == ids[0]:
+                raise invoices.InvoiceError("这张发票没有归档")
+            return real_restore(conn, invoice_id, **kwargs)
+
+        monkeypatch.setattr(invoices, "restore_invoice", refuse_first)
+        plan = importer.plan_import(connection, folder)
+        summary = importer.execute_plan(connection, plan, restore_archived=True)
+        assert summary.restored == 1
+        assert summary.restore_failed == 0
+        archived = dict(
+            connection.execute("SELECT id, archived_at FROM invoices").fetchall()
+        )
+        assert archived[ids[0]] != ""
+        assert archived[ids[1]] == ""
+        assert f"restore skipped #{ids[0]}" in capsys.readouterr().err
+    finally:
+        connection.close()
+
+
+def test_started_restore_runs_to_the_end_despite_cancel(
+    tmp_path: Path, monkeypatch
+) -> None:
+    folder = tmp_path / "december"
+    write_invoice(folder, "a.pdf", number="26502000000000000351")
+    write_invoice(folder, "b.pdf", number="26502000000000000352")
+
+    connection = db.connect(tmp_path / "invoices.db")
+    try:
+        import_folder(connection, folder)
+        ids = [
+            row[0] for row in connection.execute("SELECT id FROM invoices ORDER BY id")
+        ]
+        invoices.delete_invoices(connection, ids, allow_invoices=True)
+
+        cancel = threading.Event()
+        real_restore = invoices.restore_invoice
+        calls = {"count": 0}
+
+        def cancel_after_first(conn, invoice_id, **kwargs):
+            result = real_restore(conn, invoice_id, **kwargs)
+            calls["count"] += 1
+            if calls["count"] == 1:
+                cancel.set()
+            return result
+
+        monkeypatch.setattr(invoices, "restore_invoice", cancel_after_first)
+        plan = importer.plan_import(connection, folder)
+        summary = importer.execute_plan(
+            connection, plan, restore_archived=True, cancel=cancel
+        )
+        assert summary.restored == 2
+        assert summary.cancelled is False
+    finally:
+        connection.close()
+
+
+def test_restore_brings_back_deleted_itineraries(tmp_path: Path) -> None:
+    folder = tmp_path / "december"
+    write_invoice(folder, "a.pdf", number="26502000000000000361")
+    make_pdf(
+        folder,
+        [
+            (162, 30, "示例出行—打车——行程单"),
+            (45, 70, "申请时间：2020-12-23"),
+            (45, 90, "行程人手机号：000-0000-0000"),
+            (45, 110, "共计1单行程，合计11.11元"),
+            (45, 140, "上车时间 2020-01-01 08:30"),
+        ],
+        name="trip.pdf",
+    )
+
+    connection = db.connect(tmp_path / "invoices.db")
+    try:
+        import_folder(connection, folder)
+        by_type = dict(connection.execute("SELECT invoice_type, id FROM invoices"))
+        assert set(by_type) == {"full_digital_normal", "itinerary"}
+        itinerary_id = by_type["itinerary"]
+        invoice_id = by_type["full_digital_normal"]
+        invoices.delete_invoices(connection, [itinerary_id])
+        invoices.delete_invoices(connection, [invoice_id], allow_invoices=True)
+
+        plan = importer.plan_import(connection, folder)
+        assert set(plan.restore_ids) == {itinerary_id, invoice_id}
+        summary = importer.execute_plan(connection, plan, restore_archived=True)
+        assert summary.restored == 2
+        active = [
+            row[0]
+            for row in connection.execute(
+                "SELECT invoice_type FROM invoices WHERE archived_at = ''"
+                " ORDER BY invoice_type"
+            )
+        ]
+        assert active == ["full_digital_normal", "itinerary"]
+    finally:
+        connection.close()

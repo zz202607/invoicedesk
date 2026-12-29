@@ -1128,7 +1128,7 @@ def test_reimport_can_restore_deleted_records(api: Api, tmp_path: Path) -> None:
     assert plan["reparse_candidates"] == 0
     assert plan["restore_candidates"] == 1
     backups = tmp_path / "backups"
-    before = len(list(backups.glob("*.db")))
+    before = {path.name for path in backups.glob("*.db")}
 
     # Without the explicit restore choice the record stays archived.
     started = api.import_start("", "", plan["token"])
@@ -1139,7 +1139,7 @@ def test_reimport_can_restore_deleted_records(api: Api, tmp_path: Path) -> None:
     assert state["summary"]["restore_failed"] == 0
     assert api.list_invoices({"include_review": True})["data"]["rows"] == []
     # A no-op run (nothing imported, nothing restored) takes no backup.
-    assert len(list(backups.glob("*.db"))) == before
+    assert {path.name for path in backups.glob("*.db")} == before
 
     planned = api.import_preflight(str(folder))
     plan = planned["data"]
@@ -1152,8 +1152,18 @@ def test_reimport_can_restore_deleted_records(api: Api, tmp_path: Path) -> None:
     rows = api.list_invoices({"include_review": True})["data"]["rows"]
     assert [row["id"] for row in rows] == [invoice_id]
     assert api.list_conflicts()["data"]["archived"] == []
-    # A restore-only run takes an import backup so it can be rolled back.
-    assert len(list(backups.glob("*.db"))) == before + 1
+    # A restore-only run takes an import backup that already holds the
+    # restored row, so the restore can always be rolled back.
+    new_backups = {path.name for path in backups.glob("*.db")} - before
+    assert len(new_backups) == 1
+    snapshot = db.connect(backups / new_backups.pop())
+    try:
+        active = snapshot.execute(
+            "SELECT COUNT(*) FROM invoices WHERE archived_at = ''"
+        ).fetchone()[0]
+        assert active == 1
+    finally:
+        snapshot.close()
 
 
 def test_import_start_rejects_non_bool_restore_flag(api: Api, tmp_path: Path) -> None:
