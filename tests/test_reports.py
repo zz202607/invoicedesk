@@ -7,6 +7,7 @@ from decimal import Decimal
 import pytest
 
 from app.core import db, reports
+from app.core.models import InvoiceType
 from app.core.reports import ReportError
 from tests.report_factory import add_invoice, add_line, make_db, make_report
 
@@ -440,3 +441,120 @@ def test_from_invoices_applies_project_name(connection) -> None:
     report_id = make_report(connection)
     reports.from_invoices(connection, report_id, project_name="示例项目")
     assert reports.report_lines(connection, report_id)[0].project_name == "示例项目"
+
+
+def test_from_invoices_ignores_itineraries(connection) -> None:
+    add_invoice(connection, index=1)
+    add_invoice(
+        connection,
+        index=2,
+        number="",
+        invoice_type=InvoiceType.ITINERARY,
+        item="打车行程单",
+        category="差旅费",
+    )
+    report_id = make_report(connection)
+
+    result = reports.from_invoices(connection, report_id)
+    assert result.added == 1
+    lines = reports.report_lines(connection, report_id)
+    assert len(lines) == 1
+    assert lines[0].amount_cents == 12000
+
+
+def test_add_lines_from_invoices_skips_itinerary(connection) -> None:
+    normal = add_invoice(connection, index=1)
+    itinerary = add_invoice(
+        connection,
+        index=2,
+        number="",
+        invoice_type=InvoiceType.ITINERARY,
+        item="打车行程单",
+        category="差旅费",
+    )
+    report_id = make_report(connection)
+
+    result = reports.add_lines_from_invoices(
+        connection, report_id, [normal, itinerary]
+    )
+    assert result.added == 1
+    assert result.skipped_non_invoice == 1
+    assert result.skipped == 1
+
+
+def test_linking_an_itinerary_to_a_line_is_refused(connection) -> None:
+    itinerary = add_invoice(
+        connection,
+        index=1,
+        number="",
+        invoice_type=InvoiceType.ITINERARY,
+        item="打车行程单",
+        category="差旅费",
+    )
+    report_id = make_report(connection)
+    add_line(connection, report_id)
+
+    with pytest.raises(ReportError, match="行程单不是发票"):
+        reports.link_invoices(connection, report_id, 1, [itinerary])
+    assert reports.report_lines(connection, report_id)[0].invoice_ids == ()
+
+    with pytest.raises(ReportError, match="行程单不是发票"):
+        add_line(connection, report_id, invoice_ids=[itinerary])
+
+
+def test_archived_records_cannot_be_linked_as_evidence(connection) -> None:
+    from app.core import invoices as invoices_module
+
+    itinerary = add_invoice(
+        connection,
+        index=1,
+        number="",
+        invoice_type=InvoiceType.ITINERARY,
+        item="打车行程单",
+        category="差旅费",
+    )
+    normal = add_invoice(connection, index=2, number="ARCH1")
+    report_id = make_report(connection)
+    add_line(connection, report_id)
+
+    invoices_module.delete_invoices(connection, [itinerary])
+    invoices_module.delete_invoices(connection, [normal], allow_invoices=True)
+
+    for target in (itinerary, normal):
+        with pytest.raises(ReportError, match="不存在"):
+            reports.link_invoices(connection, report_id, 1, [target])
+        with pytest.raises(ReportError, match="不存在"):
+            add_line(connection, report_id, invoice_ids=[target])
+        with pytest.raises(ReportError, match="不存在"):
+            reports.add_lines_from_invoices(connection, report_id, [target])
+    assert reports.report_lines(connection, report_id)[0].invoice_ids == ()
+
+
+def test_archived_records_refuse_the_whole_from_invoices_batch(connection) -> None:
+    from app.core import invoices as invoices_module
+
+    archived = add_invoice(
+        connection,
+        index=1,
+        number="",
+        invoice_type=InvoiceType.ITINERARY,
+        item="打车行程单",
+        category="差旅费",
+    )
+    normal = add_invoice(connection, index=2, number="ARCHB1")
+    report_id = make_report(connection)
+    invoices_module.delete_invoices(connection, [archived])
+
+    with pytest.raises(ReportError, match="不存在"):
+        reports.add_lines_from_invoices(connection, report_id, [archived, normal])
+    assert reports.report_lines(connection, report_id) == []
+
+
+def test_reject_non_invoices_ignores_empty_ids(connection) -> None:
+    report_id = make_report(connection)
+    add_line(connection, report_id)
+    assert reports._reject_non_invoices(connection, []) is None
+    with pytest.raises(ReportError, match="至少需要一张发票"):
+        reports.link_invoices(connection, report_id, 1, [])
+    with pytest.raises(ReportError, match="至少需要一张发票"):
+        reports.add_lines_from_invoices(connection, report_id, [])

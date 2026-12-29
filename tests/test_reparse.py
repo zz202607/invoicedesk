@@ -158,3 +158,31 @@ def test_reparse_marks_a_number_conflict_without_deleting(
             assert CONFLICT_WARNING in json.loads(row["warnings"])
     finally:
         connection.close()
+
+
+def test_reparse_recognises_ride_itinerary_without_ocr(tmp_path: Path) -> None:
+    pdf = make_pdf(
+        tmp_path,
+        [
+            (162, 30, "示例出行—打车——行程单"),
+            (45, 70, "申请时间：2020-12-23"),
+            (45, 90, "行程人手机号：000-0000-0000"),
+            (45, 110, "共计2单行程，合计32.50元"),
+        ],
+        name="trip.pdf",
+    )
+    connection = db.connect(tmp_path / "pool.db")
+    try:
+        invoice_id = _insert(connection, pdf)
+        result = reparse.reparse_unrecognized(connection)
+        assert result.reparsed == 1
+        row = connection.execute(
+            "SELECT * FROM invoices WHERE id = ?", (invoice_id,)
+        ).fetchone()
+        assert row["invoice_type"] == "itinerary"
+        assert row["needs_review"] == 0
+        assert row["amount_total_cents"] == 3250
+        # Stale invoice-field warnings from the unknown parse are dropped.
+        assert json.loads(row["warnings"]) == []
+    finally:
+        connection.close()

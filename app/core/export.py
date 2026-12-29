@@ -45,6 +45,7 @@ TYPE_LABELS: dict[str, str] = {
     InvoiceType.TRAIN.value: "铁路客票",
     InvoiceType.AIR_ITINERARY.value: "航空行程单",
     InvoiceType.TAXI.value: "出租车/网约车",
+    InvoiceType.ITINERARY.value: "打车行程单",
     InvoiceType.UNKNOWN.value: "未识别",
     InvoiceType.SCANNED.value: "扫描件",
     InvoiceType.ERROR.value: "解析失败",
@@ -183,8 +184,9 @@ def parse_confidence(raw: str) -> dict[str, str]:
 def collect_rows(connection: sqlite3.Connection, filters: ExportFilters) -> list[ExportRow]:
     """Return matching invoices in a stable, print-friendly order."""
     # Archived duplicates stay out of every export; keep one copy instead.
-    where: list[str] = ["archived_at = ''"]
-    params: list[object] = []
+    # Ride-hailing itineraries are not invoices and never enter an export.
+    where: list[str] = ["archived_at = ''", "invoice_type <> ?"]
+    params: list[object] = [InvoiceType.ITINERARY.value]
     if filters.batch_id is not None:
         where.append("batch_id = ?")
         params.append(filters.batch_id)

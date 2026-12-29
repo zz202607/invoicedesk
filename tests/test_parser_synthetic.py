@@ -4,6 +4,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import fitz
+import pytest
 
 from app.core.models import InvoiceType
 from app.core.parser import parse_pdf
@@ -171,6 +172,37 @@ def test_taxi_invoice_type(tmp_path: Path) -> None:
     assert invoice.category == "差旅费"
 
 
+def test_ride_itinerary_is_recognised_as_non_invoice(tmp_path: Path) -> None:
+    lines = [
+        (162, 30, "示例出行—打车——行程单"),
+        (249, 46, "AMAP ITINERARY"),
+        (45, 70, "申请时间：2020-12-23"),
+        (45, 90, "行程人手机号：000-0000-0000"),
+        (45, 110, "共计2单行程，合计32.50元"),
+        (45, 140, "序号 服务商 车型 上车时间 城市 起点 终点 金额"),
+        (45, 170, "1 示例出行 快车 2020-12-01 10:00 重庆市 起点 终点 20.00元"),
+        (45, 200, "2 示例出行 快车 2020-12-02 09:00 重庆市 起点 终点 12.50元"),
+    ]
+    invoice = parse_pdf(make_pdf(tmp_path, lines, name="itinerary.pdf"))[0]
+
+    assert invoice.invoice_type is InvoiceType.ITINERARY
+    assert invoice.invoice_number == ""
+    assert invoice.invoice_date == "2020-12-23"
+    assert invoice.amount_total == Decimal("32.50")
+    assert invoice.item_summary == "打车行程单（2单行程）"
+    assert invoice.category == "差旅费"
+    assert invoice.needs_review is False
+    assert invoice.warnings == []
+
+
+def test_invoice_mentioning_itinerary_stays_an_invoice(tmp_path: Path) -> None:
+    lines = full_digital_lines(item="*运输服务*客运服务费", seller="示例出行公司")
+    lines.append((60, 330, "备注：行程单见附件 上车时间 2020-01-01"))
+    invoice = parse_pdf(make_pdf(tmp_path, lines))[0]
+    # Invoice markers (发票号码/电子发票) outrank the itinerary keywords.
+    assert invoice.invoice_type is InvoiceType.TAXI
+
+
 def test_air_itinerary_type(tmp_path: Path) -> None:
     lines = [
         (200, 20, "航空运输电子客票行程单"),
@@ -255,3 +287,127 @@ def test_multi_page_returns_one_record_per_page(tmp_path: Path) -> None:
     assert [record.page_index for record in records] == [0, 1]
     assert {record.page_count for record in records} == {2}
     assert [record.to_dict()["page"] for record in records] == [1, 2]
+
+
+def test_lone_itinerary_keyword_stays_unknown_for_review(tmp_path: Path) -> None:
+    lines = [
+        (20, 30, "报销说明：打车行程单已附，上车时间以纸质为准。"),
+        (20, 50, "其余说明文字，与本单无关。"),
+    ]
+    invoice = parse_pdf(make_pdf(tmp_path, lines, name="note.pdf"))[0]
+    # One keyword beside 行程单 is not enough; it goes to manual review.
+    assert invoice.invoice_type is InvoiceType.UNKNOWN
+    assert invoice.needs_review is True
+
+
+def test_incomplete_itinerary_stays_in_review(tmp_path: Path) -> None:
+    lines = [
+        (162, 30, "示例出行—打车——行程单"),
+        (249, 46, "AMAP ITINERARY"),
+        (45, 70, "行程人手机号：000-0000-0000"),
+    ]
+    invoice = parse_pdf(make_pdf(tmp_path, lines, name="trip.pdf"))[0]
+    assert invoice.invoice_type is InvoiceType.ITINERARY
+    assert invoice.needs_review is True
+    assert invoice.invoice_date == ""
+    assert invoice.amount_total is None
+    assert invoice.item_summary == "打车行程单"
+    assert "行程单申请时间缺失" in invoice.warnings
+    assert "行程单合计金额缺失" in invoice.warnings
+
+
+def test_itinerary_bi_trips_layout_and_currency_variants(tmp_path: Path) -> None:
+    lines = [
+        (20, 30, "示例出行行程单"),
+        (20, 50, "申请时间：20200102"),
+        (20, 70, "行程人手机号：000-0000-0000"),
+        (20, 90, "共计5笔行程，合计￥1,234.50元"),
+        (20, 110, "上车时间 2020-01-01 08:30"),
+    ]
+    invoice = parse_pdf(make_pdf(tmp_path, lines, name="trip.pdf"))[0]
+    assert invoice.invoice_type is InvoiceType.ITINERARY
+    assert invoice.invoice_date == "2020-01-02"
+    assert invoice.amount_total == Decimal("1234.50")
+    assert invoice.item_summary == "打车行程单（5单行程）"
+    assert invoice.needs_review is False
+
+
+def test_ride_itinerary_title_variants(tmp_path: Path) -> None:
+    titled = [
+        (20, 30, "示例网约车行程单"),
+        (20, 50, "申请时间：20200102"),
+        (20, 70, "行程人手机号：000-0000-0000"),
+        (20, 90, "共计12笔行程，合计111.10元"),
+        (20, 110, "上车时间 2020-01-01 08:30"),
+    ]
+    invoice = parse_pdf(make_pdf(tmp_path, titled, name="titled.pdf"))[0]
+    assert invoice.invoice_type is InvoiceType.ITINERARY
+    assert invoice.invoice_date == "2020-01-02"
+    assert invoice.amount_total == Decimal("111.10")
+    assert invoice.item_summary == "打车行程单（12单行程）"
+    assert invoice.needs_review is False
+
+    untitled = [
+        (20, 30, "示例网约车—行程报销单"),
+        (20, 50, "行程人手机号：000-0000-0000"),
+        (20, 70, "共计12笔行程，合计111.10元"),
+        (20, 90, "上车时间 2020-01-01 08:30"),
+    ]
+    invoice = parse_pdf(make_pdf(tmp_path, untitled, name="untitled.pdf"))[0]
+    # Without the 行程单 title it stays UNKNOWN and goes to manual review.
+    assert invoice.invoice_type is InvoiceType.UNKNOWN
+    assert invoice.needs_review is True
+
+
+def test_itinerary_markers_never_outrank_invoice_or_air(tmp_path: Path) -> None:
+    mixed = full_digital_lines()
+    mixed.append((162, 30, "示例出行—打车——行程单"))
+    invoice = parse_pdf(make_pdf(tmp_path, mixed, name="mixed.pdf"))[0]
+    # Invoice markers (发票号码/电子发票) keep a real invoice an invoice even
+    # when the title line reads 行程单.
+    assert invoice.invoice_type is InvoiceType.FULL_DIGITAL_NORMAL
+
+    air = [
+        (200, 20, "航空运输电子客票行程单"),
+        (45, 60, "行程人手机号：000-0000-0000"),
+        (45, 80, "上车时间 2020-01-01 08:30"),
+        (45, 100, "共计2单行程，合计32.50元"),
+    ]
+    invoice = parse_pdf(make_pdf(tmp_path, air, name="air.pdf"))[0]
+    assert invoice.invoice_type is InvoiceType.AIR_ITINERARY
+
+
+def test_single_itinerary_marker_stays_unknown(tmp_path: Path) -> None:
+    lines = [
+        (20, 30, "示例出行行程单"),
+        (20, 50, "行程人手机号：000-0000-0000"),
+    ]
+    invoice = parse_pdf(make_pdf(tmp_path, lines, name="note.pdf"))[0]
+    assert invoice.invoice_type is InvoiceType.UNKNOWN
+    assert invoice.needs_review is True
+
+
+@pytest.mark.parametrize(
+    ("count_text", "expected_summary"),
+    [
+        (" 共计 12 笔行程", "打车行程单（12单行程）"),
+        (" 共计 3 单行程", "打车行程单（3单行程）"),
+        ("", "打车行程单"),
+    ],
+)
+def test_itinerary_trip_count_variants(
+    tmp_path: Path, count_text: str, expected_summary: str
+) -> None:
+    lines = [
+        (20, 30, "示例出行行程单"),
+        (20, 50, "申请时间：2020-12-23"),
+        (20, 70, "行程人手机号：000-0000-0000"),
+        (20, 90, f"合计32.50元{count_text}"),
+        (20, 110, "上车时间 2020-01-01 08:30"),
+    ]
+    invoice = parse_pdf(make_pdf(tmp_path, lines, name="count.pdf"))[0]
+    assert invoice.invoice_type is InvoiceType.ITINERARY
+    assert invoice.invoice_date == "2020-12-23"
+    assert invoice.amount_total == Decimal("32.50")
+    assert invoice.item_summary == expected_summary
+    assert invoice.needs_review is False

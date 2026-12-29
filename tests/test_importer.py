@@ -645,3 +645,38 @@ def test_cancel_stops_the_automatic_reparse(tmp_path: Path, monkeypatch) -> None
         assert row["invoice_type"] == "scanned"
     finally:
         connection.close()
+
+
+def test_import_counts_invoice_and_itinerary_separately(tmp_path: Path) -> None:
+    folder = tmp_path / "2026年12月"
+    write_invoice(folder, "a.pdf")
+    make_pdf(
+        folder,
+        [
+            (162, 30, "示例出行—打车——行程单"),
+            (45, 70, "申请时间：2020-12-23"),
+            (45, 90, "行程人手机号：000-0000-0000"),
+            (45, 110, "共计1单行程，合计11.11元"),
+            (45, 140, "上车时间 2020-01-01 08:30"),
+        ],
+        name="trip.pdf",
+    )
+    connection = db.connect(tmp_path / "invoices.db")
+    try:
+        summary = import_folder(connection, folder)
+        assert summary.invoices_imported == 2
+        # The itinerary amount must not be added on top of its invoice.
+        assert summary.amount_total == Decimal("1060.00")
+        assert summary.needs_review == 0
+        assert summary.invoices_conflict == 0
+        rows = connection.execute(
+            "SELECT invoice_type, invoice_number, needs_review, category,"
+            " amount_total_cents FROM invoices ORDER BY invoice_type"
+        ).fetchall()
+        itinerary = next(row for row in rows if row["invoice_type"] == "itinerary")
+        assert itinerary["invoice_number"] == ""
+        assert itinerary["needs_review"] == 0
+        assert itinerary["category"] == "差旅费"
+        assert itinerary["amount_total_cents"] == 1111
+    finally:
+        connection.close()

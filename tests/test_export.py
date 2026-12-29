@@ -207,6 +207,40 @@ def test_collect_rows_filters_and_summary(tmp_path: Path) -> None:
         connection.close()
 
 
+def test_collect_rows_excludes_itineraries(tmp_path: Path) -> None:
+    connection = db.connect(tmp_path / "pool.db")
+    try:
+        add_invoice(connection, source_path=tmp_path / "a.pdf", total="100.00")
+        itinerary = ParsedInvoice(
+            source_path=str(tmp_path / "trip.pdf"),
+            invoice_type=InvoiceType.ITINERARY,
+            invoice_date="2026-07-30",
+            amount_total=Decimal("100.00"),
+            item_summary="打车行程单",
+            category="差旅费",
+        )
+        batch_id = db.create_batch(
+            connection, label="行程单", source_dir=str(tmp_path)
+        )
+        db.insert_file(
+            connection,
+            sha256="itinerary-sha",
+            batch_id=batch_id,
+            source_path=str(tmp_path / "trip.pdf"),
+            page_count=1,
+        )
+        db.insert_invoice(
+            connection, batch_id=batch_id, sha256="itinerary-sha", invoice=itinerary
+        )
+        connection.commit()
+
+        rows = collect_rows(connection, ExportFilters())
+        assert [row.source_name for row in rows] == ["a.pdf"]
+        assert summarize(rows).count == 1
+    finally:
+        connection.close()
+
+
 def test_filter_description_is_explicit() -> None:
     assert ExportFilters().describe() == "全部发票"
     filters = ExportFilters(

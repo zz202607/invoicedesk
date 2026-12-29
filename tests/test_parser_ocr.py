@@ -143,3 +143,32 @@ def test_single_tax_pair_fills_the_missing_party_by_position() -> None:
 def test_ocr_type_fallback_uses_title_fragments(text: str, expected: str | None) -> None:
     inferred = parser._infer_ocr_type(text)
     assert (inferred.value if inferred is not None else None) == expected
+
+
+def test_ocr_itinerary_keeps_review_and_ocr_warning(tmp_path: Path, monkeypatch) -> None:
+    from app.core.text import TextLine
+
+    def line(text: str, y: float) -> TextLine:
+        return TextLine(text, 10, y, 300, y + 10)
+
+    ocr_lines = [
+        line("示例出行—打车——行程单", 20),
+        line("申请时间：2020-12-23", 40),
+        line("行程人手机号：000-0000-0000", 60),
+        line("共计2笔行程，合计32.50元", 80),
+    ]
+    monkeypatch.setattr(parser, "_ocr_lines", lambda page: (ocr_lines, ""))
+    blank = tmp_path / "blank.pdf"
+    document = fitz.open()
+    document.new_page(width=400, height=300)
+    document.save(blank)
+    document.close()
+
+    invoice = parser.parse_pdf(blank)[0]
+    assert invoice.invoice_type.value == "itinerary"
+    assert invoice.warnings[0] == parser.OCR_WARNING
+    assert invoice.needs_review is True
+    assert str(invoice.amount_total) == "32.50"
+    assert invoice.confidence["amount_total"] == "medium"
+    assert invoice.confidence["invoice_type"] == "medium"
+    assert invoice.item_summary == "打车行程单（2单行程）"

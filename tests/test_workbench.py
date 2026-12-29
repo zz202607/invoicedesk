@@ -257,6 +257,60 @@ def test_summary_missing_amounts_and_duplicate_links(connection) -> None:
     assert [link.report_id for link in row.links] == [first_report, second_report]
 
 
+def test_itineraries_are_listed_but_never_counted_as_invoices(connection) -> None:
+    add_invoice(connection, index=1, number="I1", amount=Decimal("120.00"))
+    itinerary_id = add_invoice(
+        connection,
+        index=2,
+        number="",
+        amount=None,
+        invoice_type=InvoiceType.ITINERARY,
+        category="差旅费",
+    )
+    rows = workbench.list_invoices(connection)
+    assert len(rows) == 2
+    itinerary = next(row for row in rows if row.id == itinerary_id)
+    assert itinerary.type_label == "打车行程单"
+    assert itinerary.is_invoice is False
+
+    summary = workbench.summarize_invoices(rows)
+    assert summary.count == 1
+    assert summary.total_cents == 12000
+    assert summary.itinerary_count == 1
+    # A missing-amount itinerary never shows up as a missing invoice amount.
+    assert summary.missing_amount_count == 0
+    assert summary.review_count == 0
+
+    only = workbench.list_invoices(connection, itinerary_only=True)
+    assert [row.id for row in only] == [itinerary_id]
+
+    dashboard = workbench.dashboard_summary(rows)
+    assert dashboard.count == 1
+    assert dashboard.total_cents == 12000
+    assert dashboard.missing_amount_count == 0
+    assert [(item.category, item.count) for item in dashboard.categories] == [
+        ("办公费用", 1)
+    ]
+    assert [item.month for item in dashboard.months] == ["2026-07"]
+
+
+def test_review_count_matches_the_review_queue_with_itineraries(connection) -> None:
+    add_invoice(connection, index=1, number="R1", review=True)
+    add_invoice(
+        connection,
+        index=2,
+        number="",
+        invoice_type=InvoiceType.ITINERARY,
+        amount=None,
+        review=True,
+    )
+    rows = workbench.list_invoices(connection)
+    summary = workbench.summarize_invoices(rows)
+    queue = workbench.list_invoices(connection, review_only=True)
+    assert summary.review_count == len(queue) == 2
+    assert workbench.dashboard_summary(rows).review_count == 2
+
+
 def test_update_report_fields(connection) -> None:
     report_id = make_report(connection)
     reports.update_report(
@@ -512,3 +566,33 @@ def test_invoice_briefs(connection) -> None:
     assert briefs[invoice_id].amount_total_cents == 8800
     assert workbench.invoice_briefs(connection, ()) == {}
     assert db.cents_to_money(briefs[invoice_id].amount_total_cents) == Decimal("88.00")
+
+
+def test_unknown_stays_counted_while_itinerary_is_split_out(connection) -> None:
+    add_invoice(connection, index=1, number="N1", amount=Decimal("120.00"))
+    add_invoice(
+        connection, index=2, number="", invoice_type=InvoiceType.UNKNOWN, amount=None
+    )
+    itinerary_id = add_invoice(
+        connection,
+        index=3,
+        number="",
+        invoice_type=InvoiceType.ITINERARY,
+        amount=Decimal("99.00"),
+        category="差旅费",
+    )
+    rows = workbench.list_invoices(connection)
+    summary = workbench.summarize_invoices(rows)
+    assert summary.count == 2
+    assert summary.itinerary_count == 1
+    assert summary.missing_amount_count == 1
+    assert summary.total_cents == 12000
+    assert next(row for row in rows if row.id == itinerary_id).is_invoice is False
+
+    dashboard = workbench.dashboard_summary(rows)
+    assert dashboard.count == summary.count
+    assert dashboard.total_cents == summary.total_cents
+    assert dashboard.missing_amount_count == summary.missing_amount_count
+    assert sum(item.count for item in dashboard.categories) == 2
+    assert sum(item.total_cents for item in dashboard.categories) == 12000
+    assert sum(item.count for item in dashboard.months) == 2

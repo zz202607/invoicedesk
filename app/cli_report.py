@@ -533,7 +533,8 @@ def _run_from_invoices(args: argparse.Namespace) -> int:
     if result.skipped:
         print(
             f"跳过 {result.skipped} 张：已关联 {result.skipped_linked}、"
-            f"缺金额 {result.skipped_missing_amount}、缺日期 {result.skipped_missing_date}",
+            f"缺金额 {result.skipped_missing_amount}、缺日期 {result.skipped_missing_date}、"
+            f"非发票 {result.skipped_non_invoice}",
             file=sys.stderr,
         )
     return 0 if result.added else 1

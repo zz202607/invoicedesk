@@ -19,6 +19,8 @@ class InvoiceType(str, Enum):
     TRAIN = "train"
     AIR_ITINERARY = "air_itinerary"
     TAXI = "taxi"
+    # Ride-hailing trip lists (高德/滴滴 行程单) are evidence, not invoices.
+    ITINERARY = "itinerary"
     UNKNOWN = "unknown"
     SCANNED = "scanned"
     ERROR = "error"
@@ -28,6 +30,19 @@ class Confidence(str, Enum):
     HIGH = "high"
     MEDIUM = "medium"
     LOW = "low"
+
+
+# Document types that are not recognized invoices; deleting one from the pool
+# needs no extra confirmation. Recognized invoice type values are everything
+# else (full_digital_*, vat_electronic, toll, train, air_itinerary, taxi).
+NON_INVOICE_TYPES: frozenset[str] = frozenset(
+    {
+        InvoiceType.ITINERARY.value,
+        InvoiceType.UNKNOWN.value,
+        InvoiceType.SCANNED.value,
+        InvoiceType.ERROR.value,
+    }
+)
 
 
 @dataclass
@@ -54,6 +69,11 @@ class ParsedInvoice:
 
     @property
     def needs_review(self) -> bool:
+        # A cleanly read itinerary is a non-invoice document and needs no
+        # confirmation; OCR-read or incomplete ones keep their warnings and
+        # stay in the review queue.
+        if self.invoice_type is InvoiceType.ITINERARY:
+            return bool(self.warnings)
         if self.invoice_type in {InvoiceType.UNKNOWN, InvoiceType.SCANNED, InvoiceType.ERROR}:
             return True
         if not self.invoice_number or not self.invoice_date or self.amount_total is None:

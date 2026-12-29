@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from app.core import db
+from app.core import db, invoices
 from app.core.models import InvoiceType, ParsedInvoice
 from app.core.paths import remote_storage_reason
 
@@ -456,6 +456,127 @@ def test_batch_stats_aggregate(tmp_path: Path) -> None:
         assert stats[1].invoice_count == 1
         assert stats[1].review_count == 1
         assert stats[1].amount_total == Decimal("200.00")
+    finally:
+        connection.close()
+
+
+def test_batch_stats_excludes_itineraries(tmp_path: Path) -> None:
+    connection = db.connect(tmp_path / "invoices.db")
+    try:
+        mixed = db.create_batch(connection, label="2026年7月", source_dir=r"D:\invoices")
+        db.insert_file(
+            connection,
+            sha256="mixed-hash",
+            batch_id=mixed,
+            source_path=r"D:\invoices\a.pdf",
+            page_count=1,
+        )
+        db.insert_invoice(
+            connection, batch_id=mixed, sha256="mixed-hash", invoice=sample_invoice()
+        )
+        db.insert_invoice(
+            connection,
+            batch_id=mixed,
+            sha256="mixed-hash",
+            invoice=sample_invoice(
+                source_path=r"D:\invoices\trip.pdf",
+                page_index=1,
+                invoice_type=InvoiceType.ITINERARY,
+                invoice_number="",
+                amount_total=Decimal("1060.00"),
+            ),
+        )
+        stats = db.batch_stats(connection)
+        assert stats[0].invoice_count == 1
+        assert stats[0].amount_total == Decimal("1060.00")
+
+        trips_only = db.create_batch(connection, label="仅行程单", source_dir=r"D:\trips")
+        db.insert_file(
+            connection,
+            sha256="trips-hash",
+            batch_id=trips_only,
+            source_path=r"D:\trips\trip.pdf",
+            page_count=1,
+        )
+        db.insert_invoice(
+            connection,
+            batch_id=trips_only,
+            sha256="trips-hash",
+            invoice=sample_invoice(
+                source_path=r"D:\trips\trip.pdf",
+                invoice_type=InvoiceType.ITINERARY,
+                invoice_number="",
+                amount_total=Decimal("50.00"),
+            ),
+        )
+        stats = db.batch_stats(connection)
+        assert stats[1].invoice_count == 0
+        assert stats[1].amount_total == Decimal("0.00")
+
+        # Deleting the itinerary must not change the batch invoice statistics.
+        trip_id = connection.execute(
+            "SELECT id FROM invoices WHERE invoice_type = 'itinerary'"
+            " ORDER BY id LIMIT 1"
+        ).fetchone()["id"]
+        invoices.delete_invoices(
+            connection, [trip_id], deleted_at="2020-01-01T00:00:00+00:00"
+        )
+        after = db.batch_stats(connection)
+        assert after[0].invoice_count == 1
+        assert after[0].amount_total == Decimal("1060.00")
+        assert after[1].invoice_count == 0
+        assert after[1].amount_total == Decimal("0.00")
+
+        # An archived itinerary must not count either.
+        extra = db.insert_invoice(
+            connection,
+            batch_id=mixed,
+            sha256="mixed-hash",
+            invoice=sample_invoice(
+                source_path=r"D:\invoices\trip2.pdf",
+                page_index=2,
+                invoice_type=InvoiceType.ITINERARY,
+                invoice_number="",
+                amount_total=Decimal("5.00"),
+            ),
+        )
+        connection.execute(
+            "UPDATE invoices SET archived_at = '2020-01-01T00:00:00+00:00'"
+            " WHERE id = ?",
+            (extra,),
+        )
+        connection.commit()
+        archived_stats = db.batch_stats(connection)
+        assert archived_stats[0].invoice_count == 1
+        assert archived_stats[0].amount_total == Decimal("1060.00")
+
+        # Unknown records still count as invoices, as the pool summary does.
+        unknown_batch = db.create_batch(
+            connection, label="未识别", source_dir=r"D:\unknown"
+        )
+        db.insert_file(
+            connection,
+            sha256="unknown-hash",
+            batch_id=unknown_batch,
+            source_path=r"D:\unknown\u.pdf",
+            page_count=1,
+        )
+        db.insert_invoice(
+            connection,
+            batch_id=unknown_batch,
+            sha256="unknown-hash",
+            invoice=sample_invoice(
+                source_path=r"D:\unknown\u.pdf",
+                invoice_type=InvoiceType.UNKNOWN,
+                invoice_number="",
+                amount_total=Decimal("10.00"),
+            ),
+        )
+        final = {stat.id: stat for stat in db.batch_stats(connection)}
+        assert final[unknown_batch].invoice_count == 1
+        assert final[unknown_batch].amount_total == Decimal("10.00")
+        assert final[mixed].invoice_count == 1
+        assert final[mixed].amount_total == Decimal("1060.00")
     finally:
         connection.close()
 

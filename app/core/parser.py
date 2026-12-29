@@ -61,11 +61,27 @@ def _infer_ocr_type(text: str) -> InvoiceType | None:
     return None
 
 
+def _is_ride_itinerary(text: str) -> bool:
+    """Ride-hailing trip list (高德/滴滴 行程单): a summary of trips, not an invoice."""
+    if "行程单" not in text:
+        return False
+    # Anything carrying invoice markers is an invoice, never an itinerary —
+    # even if its remarks mention 行程单 or list trip details.
+    if "发票号码" in text or "电子发票" in text:
+        return False
+    # Require at least two independent trip-list markers so a stray mention of
+    # 行程单 beside one keyword stays UNKNOWN and goes to manual review.
+    markers = ("行程人", "单行程", "笔行程", "AMAP ITINERARY", "上车时间")
+    return sum(1 for marker in markers if marker in text) >= 2
+
+
 def _detect_type(text: str) -> InvoiceType:
     if "铁路电子客票" in text:
         return InvoiceType.TRAIN
     if "航空运输电子客票行程单" in text or ("航空" in text and "行程单" in text):
         return InvoiceType.AIR_ITINERARY
+    if _is_ride_itinerary(text):
+        return InvoiceType.ITINERARY
     if "通行费" in text and ("车牌号" in text or "通行日期" in text):
         return InvoiceType.TOLL
     if "运输服务" in text and "客运服务费" in text:
@@ -659,6 +675,55 @@ def _ocr_lines(page: fitz.Page) -> tuple[list[TextLine] | None, str]:
     return lines, ""
 
 
+def _fill_itinerary(
+    parsed: ParsedInvoice, lines: Sequence[TextLine], text: str
+) -> None:
+    """Fill a ride-hailing itinerary: a trip list, not an invoice.
+
+    Only the request date, the total and the trip count are kept so the record
+    can be shown next to its invoice; nothing here is invoice evidence.
+    """
+    date = ""
+    for anchor in find_lines(lines, r"申请时间"):
+        date = extract_date(anchor.text, allow_compact=True) or ""
+        if date:
+            break
+    total: Decimal | None = None
+    for anchor in find_lines(lines, r"合计"):
+        total = parse_money(anchor.text)
+        if total is not None:
+            break
+    trips = re.search(r"共计\s*(\d+)\s*[单笔]行程", text)
+    parsed.invoice_date = date
+    parsed.amount_total = total
+    parsed.item_summary = (
+        f"打车行程单（{trips.group(1)}单行程）" if trips else "打车行程单"
+    )
+    category = categorize(
+        item_summary=parsed.item_summary,
+        seller_name="",
+        file_name=Path(parsed.source_path).name,
+        full_text=text,
+    )
+    parsed.category = category.category
+    parsed.category_rule = category.rule
+    parsed.confidence = {
+        "invoice_type": _confidence(Confidence.HIGH),
+        "invoice_date": _confidence(Confidence.HIGH if date else Confidence.LOW),
+        "amount_total": _confidence(
+            Confidence.HIGH if total is not None else Confidence.LOW
+        ),
+        "item": _confidence(Confidence.HIGH),
+        "category": _confidence(
+            Confidence.MEDIUM if category.rule == "fallback" else Confidence.HIGH
+        ),
+    }
+    if not date:
+        parsed.warnings.append("行程单申请时间缺失")
+    if total is None:
+        parsed.warnings.append("行程单合计金额缺失")
+
+
 def parse_page(page: fitz.Page, *, source_path: str, page_index: int, page_count: int) -> ParsedInvoice:
     lines = extract_lines(page)
     text = page_text(lines)
@@ -697,6 +762,15 @@ def parse_page(page: fitz.Page, *, source_path: str, page_index: int, page_count
         if inferred is not None:
             parsed.invoice_type = inferred
             type_note = "票型按 OCR 标题片段推断"
+    if parsed.invoice_type is InvoiceType.ITINERARY:
+        _fill_itinerary(parsed, lines, text)
+        if ocr_used:
+            parsed.confidence = {
+                key: (_confidence(Confidence.MEDIUM) if value == _confidence(Confidence.HIGH) else value)
+                for key, value in parsed.confidence.items()
+            }
+            parsed.warnings.insert(0, OCR_WARNING)
+        return parsed
     parsed.invoice_number, number_conf, number_warning = _extract_invoice_number(lines)
     parsed.invoice_date, date_conf, date_warning = _extract_invoice_date(lines)
     parties, party_conf, party_warnings = _extract_parties(

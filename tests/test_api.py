@@ -18,7 +18,7 @@ import pytest
 import app.api as api_module
 from app import __version__
 from app.api import Api, _batch_id, _int_id
-from app.core import appconfig, db
+from app.core import appconfig, db, reports
 from app.core.models import InvoiceType
 from app.core.paths import output_path_reason
 from app.core.reports import ReportError
@@ -379,6 +379,7 @@ def test_empty_database_contract(tmp_path) -> None:
         "missing_amount_count": 0,
         "total_cents": 0,
         "total": "0.00",
+        "itinerary_count": 0,
     }
 
     missing = api.get_report(123)
@@ -1907,3 +1908,206 @@ def test_export_adoption_skips_known_sync_folders(
     _wait_import(api, started["data"]["job_id"])
     assert _invoice_count(tmp_path / "workbench.db") == 1
     assert not (folder / appconfig.EXPORT_SUBDIR).exists()
+
+
+def test_itinerary_summary_and_delete_endpoint(api: Api, tmp_path: Path) -> None:
+    connection = db.connect(tmp_path / "workbench.db")
+    try:
+        itinerary_id = add_invoice(
+            connection,
+            index=2,
+            number="",
+            invoice_type=InvoiceType.ITINERARY,
+            amount=Decimal("12.30"),
+            item="打车行程单",
+            category="差旅费",
+        )
+    finally:
+        connection.close()
+
+    listing = api.list_invoices({})
+    assert listing["ok"] is True
+    assert listing["data"]["summary"]["count"] == 0
+    assert listing["data"]["summary"]["total_cents"] == 0
+    assert listing["data"]["summary"]["itinerary_count"] == 1
+    assert listing["data"]["rows"][0]["invoice_type"] == "itinerary"
+    assert listing["data"]["rows"][0]["type_label"] == "打车行程单"
+
+    only = api.list_invoices({"itinerary_only": True})
+    assert [row["id"] for row in only["data"]["rows"]] == [itinerary_id]
+    only_summary = only["data"]["summary"]
+    assert only_summary["count"] == 0
+    assert only_summary["total_cents"] == 0
+    assert only_summary["itinerary_count"] == 1
+    assert only_summary["review_count"] == 0
+    assert only_summary["missing_amount_count"] == 0
+    assert only_summary["linked_count"] == 0
+
+    combo = api.list_invoices({"itinerary_only": True, "unrecognized_only": True})
+    assert combo["data"]["rows"] == []
+    assert combo["data"]["summary"]["count"] == 0
+    assert combo["data"]["summary"]["total_cents"] == 0
+    assert combo["data"]["summary"]["itinerary_count"] == 0
+    assert combo["data"]["summary"]["review_count"] == 0
+    combo_review = api.list_invoices({"itinerary_only": True, "review_only": True})
+    assert combo_review["data"]["rows"] == []
+    assert combo_review["data"]["summary"]["review_count"] == 0
+    hidden_review = api.list_invoices({"itinerary_only": True, "include_review": False})
+    assert [row["id"] for row in hidden_review["data"]["rows"]] == [itinerary_id]
+
+    deleted = api.delete_invoices([itinerary_id])
+    assert deleted["ok"] is True
+    assert deleted["data"]["deleted_ids"] == [itinerary_id]
+
+    after = api.list_invoices({})
+    assert after["data"]["rows"] == []
+    assert after["data"]["summary"]["itinerary_count"] == 0
+    archived = api.list_conflicts()["data"]["archived"]
+    assert [row["id"] for row in archived] == [itinerary_id]
+    assert archived[0]["type_label"] == "打车行程单"
+
+    restored = api.restore_invoice(itinerary_id)
+    assert restored["ok"] is True
+    assert api.list_invoices({})["data"]["summary"]["itinerary_count"] == 1
+
+
+def test_delete_invoices_endpoint_error_paths(api: Api, tmp_path: Path) -> None:
+    connection = db.connect(tmp_path / "workbench.db")
+    try:
+        invoice_id = add_invoice(
+            connection, index=1, number="INV9", amount=Decimal("10.00")
+        )
+        itinerary_id = add_invoice(
+            connection,
+            index=2,
+            number="",
+            invoice_type=InvoiceType.ITINERARY,
+            amount=Decimal("10.00"),
+            item="打车行程单",
+        )
+    finally:
+        connection.close()
+
+    missing = api.delete_invoices([9999])
+    assert missing["ok"] is False and "不存在" in missing["error"]
+
+    empty = api.delete_invoices([])
+    assert empty["ok"] is False and "选择" in empty["error"]
+
+    bad = api.delete_invoices(["not-a-number"])
+    assert bad["ok"] is False and "编号" in bad["error"]
+
+    not_bool = api.delete_invoices([itinerary_id], "yes")
+    assert not_bool["ok"] is False and "布尔" in not_bool["error"]
+    for flag in (1, 0):
+        non_bool_flag = api.delete_invoices([itinerary_id], flag)
+        assert non_bool_flag["ok"] is False
+        assert "布尔" in non_bool_flag["error"]
+        assert "data" not in non_bool_flag
+
+    scalar = api.delete_invoices("12")
+    assert scalar["ok"] is False and "选择" in scalar["error"]
+    nothing = api.delete_invoices(None)
+    assert nothing["ok"] is False and "选择" in nothing["error"]
+    still_there = api.list_invoices({"itinerary_only": True})
+    assert [row["id"] for row in still_there["data"]["rows"]] == [itinerary_id]
+
+    refused = api.delete_invoices([invoice_id])
+    assert refused["ok"] is False and "已识别发票" in refused["error"]
+
+    deleted = api.delete_invoices([itinerary_id, itinerary_id])
+    assert deleted["ok"] is True
+    assert deleted["data"]["deleted_ids"] == [itinerary_id]
+    again = api.delete_invoices([itinerary_id])
+    assert again["ok"] is False and "已归档" in again["error"]
+
+    forced = api.delete_invoices([invoice_id], True)
+    assert forced["ok"] is True
+    assert forced["data"]["deleted_ids"] == [invoice_id]
+
+
+def test_review_only_includes_flagged_itineraries(api: Api, tmp_path: Path) -> None:
+    connection = db.connect(tmp_path / "workbench.db")
+    try:
+        itinerary_id = add_invoice(
+            connection,
+            index=3,
+            number="",
+            invoice_type=InvoiceType.ITINERARY,
+            amount=None,
+            review=True,
+        )
+    finally:
+        connection.close()
+
+    summary = api.list_invoices({})["data"]["summary"]
+    assert summary["count"] == 0
+    assert summary["total_cents"] == 0
+    assert summary["itinerary_count"] == 1
+    assert summary["review_count"] == 1
+
+    queue = api.list_invoices({"review_only": True})
+    assert [row["id"] for row in queue["data"]["rows"]] == [itinerary_id]
+    assert queue["data"]["rows"][0]["needs_review"] is True
+    assert api.dashboard({})["data"]["review_count"] == summary["review_count"]
+
+
+def test_itineraries_stay_out_of_pool_summary_and_dashboard(
+    api: Api, tmp_path: Path
+) -> None:
+    connection = db.connect(tmp_path / "workbench.db")
+    try:
+        paid = add_invoice(
+            connection,
+            index=1,
+            number="",
+            date="2020-01-01",
+            seller="示例出行",
+            amount=Decimal("99.00"),
+            category="差旅费",
+            invoice_type=InvoiceType.ITINERARY,
+        )
+        add_invoice(
+            connection,
+            index=2,
+            number="",
+            date="2020-01-02",
+            amount=None,
+            invoice_type=InvoiceType.ITINERARY,
+        )
+        report_id = reports.create_report(
+            connection, company="示例公司", reporter="张三", month="2020-01"
+        )
+        line_id = reports.add_line(
+            connection,
+            report_id,
+            line_date="2020-01-01",
+            category="差旅费",
+            description="打车",
+            amount_cents=9900,
+        )
+        # Legacy data: an itinerary linked before it was classified.
+        connection.execute(
+            "INSERT INTO report_line_invoices (line_id, invoice_id) VALUES (?, ?)",
+            (line_id, paid),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    summary = api.list_invoices({})["data"]["summary"]
+    assert summary["count"] == 0
+    assert summary["total_cents"] == 0
+    assert summary["missing_amount_count"] == 0
+    assert summary["linked_count"] == 0
+    assert summary["itinerary_count"] == 2
+    assert summary["review_count"] == 0
+
+    dash = api.dashboard({})["data"]
+    assert dash["count"] == 0
+    assert dash["total_cents"] == 0
+    assert dash["total"] == "0.00"
+    assert dash["missing_amount_count"] == 0
+    assert dash["linked_count"] == 0
+    assert dash["categories"] == []
+    assert dash["months"] == []
