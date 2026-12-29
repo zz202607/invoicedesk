@@ -1,7 +1,7 @@
 # 发票管家（InvoiceDesk）· PROGRESS
 
 > 最后更新：2026-12-29
-> 当前阶段：**行程单识别与删除已实现（分支 `feat/itinerary-delete`，待 PR/CI）；上一里程碑 v1.0.0（PR #18，`4b9fb34`）**
+> 当前阶段：**行程单识别与删除已合入 main（PR #19，`c0a5797`）；上一里程碑 v1.0.0（PR #18，`4b9fb34`）**
 > 分支：`main` · 仓库：[invoicedesk](https://github.com/zz202607/invoicedesk)
 
 ## 现在
