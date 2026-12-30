@@ -1440,6 +1440,8 @@ class Api:
             "reparse_candidates": summary.reparse_candidates,
             "reparsed": summary.reparsed,
             "reparse_failed": summary.reparse_failed,
+            "restored": summary.restored,
+            "restore_failed": summary.restore_failed,
             "cancelled": summary.cancelled,
         }
 
@@ -1476,12 +1478,21 @@ class Api:
                 estimate_ocr=False,
             )
 
-    def _run_import_job(self, job: _ImportJob, plan: importer.ImportPlan) -> None:
+    def _run_import_job(
+        self,
+        job: _ImportJob,
+        plan: importer.ImportPlan,
+        restore_archived: bool = False,
+    ) -> None:
         """Background worker: import under its own connection, report progress."""
         try:
             with contextlib.closing(self._connect()) as connection:
                 summary = importer.execute_plan(
-                    connection, plan, progress=job.progress, cancel=job.cancel
+                    connection,
+                    plan,
+                    progress=job.progress,
+                    cancel=job.cancel,
+                    restore_archived=restore_archived,
                 )
                 try:
                     with connection:
@@ -1501,7 +1512,7 @@ class Api:
             )
             job.finish("error", error="导入失败，请查看控制台日志。")
             return
-        if summary.files_imported:
+        if summary.files_imported or summary.restored:
             self._import_backup()
         job.finish("done", summary=self._summary_dict(summary))
 
@@ -1528,6 +1539,7 @@ class Api:
             "duplicate_files": plan.duplicate_files,
             "ocr_pages": plan.ocr_pages,
             "reparse_candidates": plan.reparse_candidates,
+            "restore_candidates": len(plan.restore_ids),
             "export_dir_preview": self._import_export_dir_preview(
                 Path(plan.source_dir)
             ),
@@ -1536,9 +1548,21 @@ class Api:
 
     @_endpoint
     def import_start(
-        self, path: str = "", label: str = "", token: str = ""
+        self,
+        path: str = "",
+        label: str = "",
+        token: str = "",
+        restore_archived: bool = False,
     ) -> dict[str, Any]:
-        """Start a background import; poll ``import_status`` for progress."""
+        """Start a background import; poll ``import_status`` for progress.
+
+        ``restore_archived`` is the confirmation dialog's choice to also bring
+        deleted/archived duplicate records back into the pool; it is read from
+        the preflight plan's ``restore_candidates``. Only a real boolean is
+        accepted so a stray truthy value can never opt into the restore.
+        """
+        if not isinstance(restore_archived, bool):
+            raise ReportError("恢复选项必须是布尔值")
         job = self._import_job
         if job is not None and job.running:
             raise ReportError("已有导入正在进行，请等待完成或先取消。")
@@ -1549,7 +1573,7 @@ class Api:
         self._import_job = job
         thread = threading.Thread(
             target=self._run_import_job,
-            args=(job, plan),
+            args=(job, plan, restore_archived),
             name="invoicedesk-import",
             daemon=True,
         )

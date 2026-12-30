@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+import sys
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -40,6 +41,8 @@ SKIP_DIRS = {
     LEGACY_DATA_SUBDIR,
 }
 HASH_CHUNK_SIZE = 1024 * 1024
+# Keep each ``IN (...)`` list well under SQLite's bound-variable cap.
+HASH_QUERY_CHUNK = 500
 CONFLICT_WARNING = "票号相同但开票日期/金额/销售方不一致,需人工核对"
 INCOMPLETE_WARNING = "关键字段缺失,无法确认是否重复,需人工核对"
 # A page with less extractable text than this is likely a scan or screenshot;
@@ -71,6 +74,9 @@ class ImportPlan:
     duplicate_hashes: frozenset[str]
     ocr_pages: int
     reparse_candidates: int
+    # Archived/deleted rows whose source file is in this folder again; the
+    # confirmation dialog offers to restore them when the import is confirmed.
+    restore_ids: tuple[int, ...] = ()
 
     @property
     def new_files(self) -> int:
@@ -95,6 +101,10 @@ class ImportSummary:
     reparse_candidates: int = 0
     reparsed: int = 0
     reparse_failed: int = 0
+    # Deleted/archived rows brought back into the pool by this import, and
+    # rows whose restore raised unexpectedly (the import still committed).
+    restored: int = 0
+    restore_failed: int = 0
     # The import itself committed, but the follow-up OCR retry was stopped
     # early. A cancel before the batch commits raises ImportCancelled instead.
     cancelled: bool = False
@@ -159,16 +169,52 @@ def _unrecognized_duplicate_ids(
     """Old unrecognized rows whose file is seen again in this import."""
     if not hashes:
         return []
-    values = tuple(hashes)
-    return [
-        row[0]
-        for row in connection.execute(
-            "SELECT id FROM invoices"
-            f" WHERE file_sha256 IN ({', '.join('?' for _ in values)})"
-            " AND invoice_type IN ('scanned', 'unknown', 'error')"
-            " AND archived_at = ''",
-            values,
+    rows: list[int] = []
+    for chunk in _hash_chunks(hashes):
+        rows.extend(
+            row[0]
+            for row in connection.execute(
+                "SELECT id FROM invoices"
+                f" WHERE file_sha256 IN ({', '.join('?' for _ in chunk)})"
+                " AND invoice_type IN ('scanned', 'unknown', 'error')"
+                " AND archived_at = ''",
+                chunk,
+            )
         )
+    return sorted(rows)
+
+
+def _archived_duplicate_ids(
+    connection: sqlite3.Connection, hashes: set[str] | frozenset[str]
+) -> list[int]:
+    """Deleted/archived rows whose file is seen again in this import.
+
+    Hash dedup keeps skipped files in ``files`` forever, so a folder that was
+    deleted from the pool could never be imported again. These rows are what
+    the confirmation dialog offers to restore (source files stay untouched).
+    """
+    if not hashes:
+        return []
+    rows: list[int] = []
+    for chunk in _hash_chunks(hashes):
+        rows.extend(
+            row[0]
+            for row in connection.execute(
+                "SELECT id FROM invoices"
+                f" WHERE file_sha256 IN ({', '.join('?' for _ in chunk)})"
+                " AND archived_at <> ''",
+                chunk,
+            )
+        )
+    return sorted(rows)
+
+
+def _hash_chunks(hashes: set[str] | frozenset[str]) -> list[tuple[str, ...]]:
+    """Split hashes so ``IN (...)`` never exceeds SQLite's bound-variable cap."""
+    values = tuple(sorted(hashes))
+    return [
+        values[start : start + HASH_QUERY_CHUNK]
+        for start in range(0, len(values), HASH_QUERY_CHUNK)
     ]
 
 
@@ -199,6 +245,64 @@ def _retry_unrecognized_duplicates(
     return reparse.reparse_unrecognized(
         connection, invoice_ids=ids, progress=progress, cancel=cancel
     )
+
+
+def _restore_archived_duplicates(
+    connection: sqlite3.Connection,
+    restore_ids: tuple[int, ...],
+    hashes: set[str] | frozenset[str],
+) -> tuple[int, int]:
+    """Bring deleted/archived rows back when their file is imported again.
+
+    Each row is re-checked against the preflight hashes and archive state
+    (the row may have changed since the preflight) and then goes through
+    ``invoices.restore_invoice`` so the restore is audited and a same-number
+    conflict re-enters review. A changed row is skipped instead of failing
+    the whole job. Callers invoke this only for a non-cancelled job, so the
+    restore either runs to the end or does not start.
+
+    Returns ``(restored, failed)``. ``InvoiceError`` means the row changed
+    since the preflight (restored elsewhere, removed, re-linked): it is a
+    benign skip, logged to stderr and not counted as a failure. Any other
+    exception is counted and skipped too — the import itself already
+    committed, so it must not turn into a failed job with a half-applied
+    state.
+    """
+    if not restore_ids or not hashes:
+        return 0, 0
+    from app.core import invoices  # local import avoids a module cycle
+
+    restored = failed = 0
+    for invoice_id in restore_ids:
+        row = connection.execute(
+            "SELECT archived_at, file_sha256 FROM invoices WHERE id = ?",
+            (invoice_id,),
+        ).fetchone()
+        if row is None or not row["archived_at"] or row["file_sha256"] not in hashes:
+            continue
+        try:
+            invoices.restore_invoice(connection, invoice_id)
+        except invoices.InvoiceError as exc:
+            # changed since the preflight (already restored, re-linked, ...);
+            # log the type only — messages could carry invoice data, and an
+            # ASCII line can never trip a GBK console's encoding.
+            print(
+                f"[importer] restore skipped #{invoice_id}: {type(exc).__name__}",
+                file=sys.stderr,
+            )
+            continue
+        except Exception as exc:  # noqa: BLE001 - keep the committed import reportable
+            # Never leave a half-applied transaction behind, and log only the
+            # type: invoice_id is an internal row id, never invoice data.
+            connection.rollback()
+            print(
+                f"[importer] restore failed #{invoice_id}: {type(exc).__name__}",
+                file=sys.stderr,
+            )
+            failed += 1
+            continue
+        restored += 1
+    return restored, failed
 
 
 def _ocr_available() -> bool:
@@ -262,6 +366,7 @@ def plan_import(
         duplicate_hashes=frozenset(duplicate_hashes),
         ocr_pages=ocr_pages,
         reparse_candidates=reparse_candidates,
+        restore_ids=tuple(_archived_duplicate_ids(connection, duplicate_hashes)),
     )
 
 
@@ -271,6 +376,7 @@ def execute_plan(
     *,
     progress: ProgressFn | None = None,
     cancel: threading.Event | None = None,
+    restore_archived: bool = False,
 ) -> ImportSummary:
     """Run a plan in one transaction; cancelling before the commit rolls back.
 
@@ -278,6 +384,12 @@ def execute_plan(
     phase leaves the database exactly as it was. The OCR retry for old
     duplicates runs after the commit; cancelling there stops the retry and
     reports ``cancelled`` instead of undoing a finished import.
+
+    ``restore_archived`` brings the plan's deleted/archived duplicates back
+    into the pool (the confirmation dialog asks for this). It runs after the
+    commit and only when the job was not cancelled: a cancelled parse or
+    reparse retry must not resurrect anything, and a started restore runs to
+    the end instead of stopping halfway.
     """
 
     def notify(stage: str, done: int, total: int, name: str = "") -> None:
@@ -296,6 +408,13 @@ def execute_plan(
             progress=progress,
             cancel=cancel,
         )
+        retry_cancelled = bool(retry and retry.cancelled)
+        cancelled = cancel is not None and cancel.is_set()
+        restored, restore_failed = 0, 0
+        if restore_archived and not cancelled and not retry_cancelled:
+            restored, restore_failed = _restore_archived_duplicates(
+                connection, plan.restore_ids, plan.duplicate_hashes
+            )
         return ImportSummary(
             batch_id=None,
             label=plan.label,
@@ -311,7 +430,9 @@ def execute_plan(
             reparse_candidates=retry.candidates if retry else 0,
             reparsed=retry.reparsed if retry else 0,
             reparse_failed=retry.failed if retry else 0,
-            cancelled=bool(retry and retry.cancelled),
+            restored=restored,
+            restore_failed=restore_failed,
+            cancelled=cancelled or retry_cancelled,
         )
 
     check_cancel()
@@ -430,6 +551,12 @@ def execute_plan(
             progress=progress,
             cancel=cancel,
         )
+    retry_cancelled = bool(retry and retry.cancelled)
+    restored, restore_failed = 0, 0
+    if restore_archived and not cancelled and not retry_cancelled:
+        restored, restore_failed = _restore_archived_duplicates(
+            connection, plan.restore_ids, plan.duplicate_hashes
+        )
     return ImportSummary(
         batch_id=batch_id,
         label=plan.label,
@@ -445,7 +572,9 @@ def execute_plan(
         reparse_candidates=retry.candidates if retry else 0,
         reparsed=retry.reparsed if retry else 0,
         reparse_failed=retry.failed if retry else 0,
-        cancelled=cancelled or bool(retry and retry.cancelled),
+        restored=restored,
+        restore_failed=restore_failed,
+        cancelled=cancelled or retry_cancelled,
     )
 
 
