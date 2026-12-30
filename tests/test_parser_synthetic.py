@@ -7,7 +7,8 @@ import fitz
 import pytest
 
 from app.core.models import InvoiceType
-from app.core.parser import parse_pdf
+from app.core.parser import _extract_parties, parse_pdf
+from app.core.text import TextLine
 from tests.pdf_factory import full_digital_lines, make_pdf
 
 
@@ -88,8 +89,96 @@ def test_train_uses_invoice_date_not_travel_date(tmp_path: Path) -> None:
     assert invoice.amount_total == Decimal("72.00")
     assert invoice.seller_name == "中国铁路"
     assert invoice.buyer_name == "示例甲公司"
+    # Column layout is unchanged: an unpaired tax ID is not borrowed for the
+    # buyer, and the column-anchored name keeps its high confidence.
+    assert invoice.buyer_tax_id == ""
+    assert invoice.confidence["buyer_name"] == "high"
     assert invoice.item_summary == "铁路客票（示例甲站→示例乙站）"
     assert invoice.category == "差旅费"
+
+
+def test_train_reads_inline_buyer_on_new_ticket_layout(tmp_path: Path) -> None:
+    """Newer railway e-tickets print each label inline with its value.
+
+    The buyer name and the tax ID sit side by side on the same row, the way
+    the real page lays them out.
+    """
+    lines = [
+        (200, 20, "电子发票（铁路电子客票）"),
+        (20, 50, "发票号码:24500000000000000009"),
+        (430, 50, "开票日期:2026年12月28日"),
+        (20, 165, "票价:￥72.00"),
+        (90, 85, "示例甲站"),
+        (412, 85, "示例乙站"),
+        (20, 305, "购买方名称:示例科技有限公司"),
+        (330, 305, "统一社会信用代码:91000000MA0000000X"),
+    ]
+    invoice = parse_pdf(make_pdf(tmp_path, lines))[0]
+
+    assert invoice.invoice_type is InvoiceType.TRAIN
+    assert invoice.buyer_name == "示例科技有限公司"
+    assert invoice.buyer_tax_id == "91000000MA0000000X"
+    assert invoice.seller_name == "中国铁路"
+    # The inline fallback is free-text matching, so it stays medium; the tax
+    # ID has no confidence key at all (same as the column layout).
+    assert invoice.confidence["buyer_name"] == "medium"
+    assert "buyer_tax_id" not in invoice.confidence
+    assert invoice.amount_total == Decimal("72.00")
+
+
+def test_train_inline_buyer_stops_before_tax_id_on_the_same_line(
+    tmp_path: Path,
+) -> None:
+    lines = [
+        (200, 20, "电子发票（铁路电子客票）"),
+        (20, 50, "发票号码:24500000000000000009"),
+        (430, 50, "开票日期:2026年12月28日"),
+        (20, 165, "票价:￥72.00"),
+        (90, 85, "示例甲站"),
+        (412, 85, "示例乙站"),
+        (20, 305, "购买方名称:示例科技有限公司 统一社会信用代码:91000000MA0000000X"),
+    ]
+    invoice = parse_pdf(make_pdf(tmp_path, lines))[0]
+
+    assert invoice.buyer_name == "示例科技有限公司"
+    assert invoice.buyer_tax_id == "91000000MA0000000X"
+
+
+def test_train_inline_buyer_accepts_fullwidth_colon_and_missing_tax_id(
+    tmp_path: Path,
+) -> None:
+    lines = [
+        (200, 20, "电子发票（铁路电子客票）"),
+        (20, 50, "发票号码:24500000000000000009"),
+        (430, 50, "开票日期:2026年12月28日"),
+        (20, 165, "票价:￥72.00"),
+        (90, 85, "示例甲站"),
+        (412, 85, "示例乙站"),
+        (20, 305, "购买方名称：示例乙科技有限公司"),
+    ]
+    invoice = parse_pdf(make_pdf(tmp_path, lines))[0]
+
+    assert invoice.buyer_name == "示例乙科技有限公司"
+    assert invoice.buyer_tax_id == ""
+
+
+def test_train_inline_buyer_ignores_tax_ids_above_the_buyer_label(
+    tmp_path: Path,
+) -> None:
+    lines = [
+        (200, 20, "电子发票（铁路电子客票）"),
+        (20, 50, "发票号码:24500000000000000009"),
+        (430, 50, "开票日期:2026年12月28日"),
+        (20, 165, "票价:￥72.00"),
+        (20, 200, "纳税人识别号:91000000MA0000000Y"),
+        (90, 85, "示例甲站"),
+        (412, 85, "示例乙站"),
+        (20, 305, "购买方名称:示例科技有限公司"),
+    ]
+    invoice = parse_pdf(make_pdf(tmp_path, lines))[0]
+
+    assert invoice.buyer_name == "示例科技有限公司"
+    assert invoice.buyer_tax_id == ""
 
 
 def test_scanned_pdf_needs_review(tmp_path: Path) -> None:
@@ -411,3 +500,278 @@ def test_itinerary_trip_count_variants(
     assert invoice.amount_total == Decimal("32.50")
     assert invoice.item_summary == expected_summary
     assert invoice.needs_review is False
+
+
+def test_train_inline_ambiguous_tax_ids_leave_tax_id_empty(tmp_path: Path) -> None:
+    lines = [
+        (200, 20, "电子发票（铁路电子客票）"),
+        (20, 50, "发票号码:24500000000000000009"),
+        (430, 50, "开票日期:2026年12月28日"),
+        (20, 165, "票价:￥72.00"),
+        (90, 85, "示例甲站"),
+        (412, 85, "示例乙站"),
+        (20, 305, "购买方名称:示例科技有限公司"),
+        (330, 305, "统一社会信用代码:91000000MA0000000X"),
+        (330, 325, "纳税人识别号:91000000MA0000000Y"),
+    ]
+    invoice = parse_pdf(make_pdf(tmp_path, lines))[0]
+
+    assert invoice.buyer_name == "示例科技有限公司"
+    assert invoice.buyer_tax_id == ""
+
+
+def test_train_inline_ignores_seller_tax_id(tmp_path: Path) -> None:
+    lines = [
+        (200, 20, "电子发票（铁路电子客票）"),
+        (20, 50, "发票号码:24500000000000000009"),
+        (430, 50, "开票日期:2026年12月28日"),
+        (20, 165, "票价:￥72.00"),
+        (90, 85, "示例甲站"),
+        (412, 85, "示例乙站"),
+        (20, 305, "购买方名称:示例科技有限公司"),
+        (20, 340, "销售方名称:示例铁路运营有限公司"),
+        (330, 340, "统一社会信用代码:91000000MA0000000Z"),
+    ]
+    invoice = parse_pdf(make_pdf(tmp_path, lines))[0]
+
+    assert invoice.buyer_name == "示例科技有限公司"
+    assert invoice.buyer_tax_id == ""
+
+
+@pytest.mark.parametrize(
+    ("tail", "expected_tax_id"),
+    [
+        (" 纳税人识别号:91000000MA0000000Y", "91000000MA0000000Y"),
+        # A seller label on the same line also owns the tax ID after it:
+        # the buyer keeps only the name and never borrows the seller's ID.
+        (
+            " 销售方名称:示例运输有限公司 统一社会信用代码:91000000MA0000000Z",
+            "",
+        ),
+    ],
+)
+def test_train_inline_buyer_stops_at_the_next_label(
+    tmp_path: Path, tail: str, expected_tax_id: str
+) -> None:
+    lines = [
+        (200, 20, "电子发票（铁路电子客票）"),
+        (20, 50, "发票号码:24500000000000000009"),
+        (430, 50, "开票日期:2026年12月28日"),
+        (20, 165, "票价:￥72.00"),
+        (90, 85, "示例甲站"),
+        (412, 85, "示例乙站"),
+        (20, 305, "购买方名称:示例科技有限公司" + tail),
+    ]
+    invoice = parse_pdf(make_pdf(tmp_path, lines))[0]
+
+    assert invoice.buyer_name == "示例科技有限公司"
+    assert invoice.buyer_tax_id == expected_tax_id
+
+
+@pytest.mark.parametrize("label_line", ["购买方名称:", "购买方名称:   "])
+def test_train_inline_empty_buyer_value_stays_low(
+    tmp_path: Path, label_line: str
+) -> None:
+    lines = [
+        (200, 20, "电子发票（铁路电子客票）"),
+        (20, 50, "发票号码:24500000000000000009"),
+        (430, 50, "开票日期:2026年12月28日"),
+        (20, 165, "票价:￥72.00"),
+        (90, 85, "示例甲站"),
+        (412, 85, "示例乙站"),
+        (20, 305, label_line),
+    ]
+    invoice = parse_pdf(make_pdf(tmp_path, lines))[0]
+
+    assert invoice.buyer_name == ""
+    assert invoice.buyer_tax_id == ""
+    assert invoice.confidence["buyer_name"] == "low"
+
+
+def test_train_inline_reads_tax_id_on_the_row_below(tmp_path: Path) -> None:
+    lines = [
+        (200, 20, "电子发票（铁路电子客票）"),
+        (20, 50, "发票号码:24500000000000000009"),
+        (430, 50, "开票日期:2026年12月28日"),
+        (20, 165, "票价:￥72.00"),
+        (90, 85, "示例甲站"),
+        (412, 85, "示例乙站"),
+        (20, 305, "购买方名称:示例科技有限公司"),
+        (330, 325, "统一社会信用代码:91000000MA0000000X"),
+    ]
+    invoice = parse_pdf(make_pdf(tmp_path, lines))[0]
+
+    assert invoice.buyer_tax_id == "91000000MA0000000X"
+    assert invoice.confidence["buyer_name"] == "medium"
+
+
+def test_train_inline_repeated_tax_id_counts_once(tmp_path: Path) -> None:
+    lines = [
+        (200, 20, "电子发票（铁路电子客票）"),
+        (20, 50, "发票号码:24500000000000000009"),
+        (430, 50, "开票日期:2026年12月28日"),
+        (20, 165, "票价:￥72.00"),
+        (90, 85, "示例甲站"),
+        (412, 85, "示例乙站"),
+        (20, 305, "购买方名称:示例科技有限公司"),
+        (330, 305, "统一社会信用代码:91000000MA0000000X"),
+        (330, 325, "统一社会信用代码:91000000MA0000000X"),
+    ]
+    invoice = parse_pdf(make_pdf(tmp_path, lines))[0]
+
+    assert invoice.buyer_tax_id == "91000000MA0000000X"
+
+
+@pytest.mark.parametrize(
+    ("tax_y", "expected_tax_id"),
+    [
+        (345, "91000000MA0000000X"),
+        (346, ""),
+        (297, "91000000MA0000000X"),
+        (296, ""),
+    ],
+)
+def test_train_inline_tax_id_row_band_boundaries(
+    tmp_path: Path, tax_y: int, expected_tax_id: str
+) -> None:
+    lines = [
+        (200, 20, "电子发票（铁路电子客票）"),
+        (20, 50, "发票号码:24500000000000000009"),
+        (430, 50, "开票日期:2026年12月28日"),
+        (20, 165, "票价:￥72.00"),
+        (90, 85, "示例甲站"),
+        (412, 85, "示例乙站"),
+        (20, 305, "购买方名称:示例科技有限公司"),
+        (330, tax_y, "统一社会信用代码:91000000MA0000000X"),
+    ]
+    invoice = parse_pdf(make_pdf(tmp_path, lines))[0]
+
+    assert invoice.buyer_tax_id == expected_tax_id
+
+
+def test_train_inline_ignores_tax_ids_far_below_the_buyer_label(
+    tmp_path: Path,
+) -> None:
+    lines = [
+        (200, 20, "电子发票（铁路电子客票）"),
+        (20, 50, "发票号码:24500000000000000009"),
+        (430, 50, "开票日期:2026年12月28日"),
+        (20, 165, "票价:￥72.00"),
+        (90, 85, "示例甲站"),
+        (412, 85, "示例乙站"),
+        (20, 305, "购买方名称:示例科技有限公司"),
+        (20, 430, "备注 纳税人识别号:91000000MA0000000Y"),
+    ]
+    invoice = parse_pdf(make_pdf(tmp_path, lines))[0]
+
+    assert invoice.buyer_name == "示例科技有限公司"
+    assert invoice.buyer_tax_id == ""
+
+
+def test_train_inline_buyer_strips_invisible_characters(tmp_path: Path) -> None:
+    lines = [
+        (200, 20, "电子发票（铁路电子客票）"),
+        (20, 50, "发票号码:24500000000000000009"),
+        (430, 50, "开票日期:2026年12月28日"),
+        (20, 165, "票价:￥72.00"),
+        (90, 85, "示例甲站"),
+        (412, 85, "示例乙站"),
+        (20, 305, "购买方名称:示例\u200b科技\u200d有限公司"),
+    ]
+    invoice = parse_pdf(make_pdf(tmp_path, lines))[0]
+
+    assert invoice.buyer_name == "示例科技有限公司"
+    assert invoice.confidence["buyer_name"] == "medium"
+
+def test_train_inline_buyer_zero_width_only_stays_low(tmp_path: Path) -> None:
+    lines = [
+        (200, 20, "电子发票（铁路电子客票）"),
+        (20, 50, "发票号码:24500000000000000009"),
+        (430, 50, "开票日期:2026年12月28日"),
+        (20, 165, "票价:￥72.00"),
+        (90, 85, "示例甲站"),
+        (412, 85, "示例乙站"),
+        (20, 305, "购买方名称:\u200b\u200b"),
+    ]
+    invoice = parse_pdf(make_pdf(tmp_path, lines))[0]
+
+    assert invoice.buyer_name == ""
+    assert invoice.buyer_tax_id == ""
+    assert invoice.confidence["buyer_name"] == "low"
+
+
+def test_train_inline_buyer_name_with_seller_word_is_kept(tmp_path: Path) -> None:
+    lines = [
+        (200, 20, "电子发票（铁路电子客票）"),
+        (20, 50, "发票号码:24500000000000000009"),
+        (430, 50, "开票日期:2026年12月28日"),
+        (20, 165, "票价:￥72.00"),
+        (90, 85, "示例甲站"),
+        (412, 85, "示例乙站"),
+        (20, 305, "购买方名称:示例销售方科技有限公司"),
+        (330, 305, "统一社会信用代码:91000000MA0000000X"),
+    ]
+    invoice = parse_pdf(make_pdf(tmp_path, lines))[0]
+
+    assert invoice.buyer_name == "示例销售方科技有限公司"
+    assert invoice.buyer_tax_id == "91000000MA0000000X"
+
+
+def test_train_inline_empty_buyer_drops_same_band_tax_id(tmp_path: Path) -> None:
+    lines = [
+        (200, 20, "电子发票（铁路电子客票）"),
+        (20, 50, "发票号码:24500000000000000009"),
+        (430, 50, "开票日期:2026年12月28日"),
+        (20, 165, "票价:￥72.00"),
+        (90, 85, "示例甲站"),
+        (412, 85, "示例乙站"),
+        (20, 305, "购买方名称:"),
+        (330, 305, "统一社会信用代码:91000000MA0000000X"),
+    ]
+    invoice = parse_pdf(make_pdf(tmp_path, lines))[0]
+
+    assert invoice.buyer_name == ""
+    assert invoice.buyer_tax_id == ""
+    assert invoice.confidence["buyer_name"] == "low"
+
+
+def test_train_inline_buyer_capture_is_capped_at_120_chars() -> None:
+    # A very long single line is clipped when drawn on a page, so feed the
+    # extracted line straight to the party parser.
+    for length, expected in ((120, "科" * 120), (121, "")):
+        lines = [
+            TextLine("发票号码:24500000000000000009", 20, 50, 200, 62),
+            TextLine(
+                f"购买方名称:{'科' * length} 统一社会信用代码:91000000MA0000000X",
+                20,
+                300,
+                600,
+                312,
+            ),
+        ]
+        values, confidence, _warnings = _extract_parties(
+            lines, InvoiceType.TRAIN, 800
+        )
+
+        assert values["buyer_name"] == expected
+        assert values["buyer_tax_id"] == ("91000000MA0000000X" if expected else "")
+        assert confidence["buyer_name"] == ("medium" if expected else "low")
+
+def test_train_column_layout_buyer_name_strips_invisible_chars(
+    tmp_path: Path,
+) -> None:
+    lines = [
+        (200, 20, "电子发票(铁路电子客票)"),
+        (20, 50, "发票号码:24500000000000000001"),
+        (430, 50, "开票日期:2024年12月02日"),
+        (20, 165, "票价:￥72.00"),
+        (90, 85, "示例甲站"),
+        (412, 85, "示例乙站"),
+        (20, 305, "购买方名称:"),
+        (90, 305, "示例\u200b甲公司"),
+        (360, 305, "统一社会信用代码:91500000TEST00001X"),
+    ]
+    invoice = parse_pdf(make_pdf(tmp_path, lines))[0]
+
+    assert invoice.buyer_name == "示例甲公司"
+    assert invoice.confidence["buyer_name"] == "high"

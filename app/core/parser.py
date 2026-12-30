@@ -40,6 +40,14 @@ ITEM_RE = re.compile(r"\*([^*]+)\*([^*]+)")
 TAX_ID_RE = re.compile(
     r"(?<![0-9A-Z])(?:(?=[0-9A-Z]*[A-Z])[0-9A-Z]{15,20}|\d{15,18})(?![0-9A-Z])"
 )
+# Rows below the railway-ticket buyer label still in its own block; anything
+# further down is a note or footer, not the buyer's tax ID.
+INLINE_TAX_ROW_SPAN = 40
+# Control, zero-width and line-separator characters a PDF text layer can
+# smuggle into a free-text capture.
+_INVISIBLE_CHARS = dict.fromkeys(
+    [*range(0x20), 0x7F, *range(0x200B, 0x2010), *range(0x2028, 0x2030), 0xFEFF]
+)
 
 
 def _confidence(value: Confidence) -> str:
@@ -331,6 +339,31 @@ def _partner_name(
     return best
 
 
+def _buyer_tax_id_below(lines: Sequence[TextLine], label: TextLine) -> str:
+    """Buyer tax ID for the inline railway-ticket layout.
+
+    Only lines inside the buyer label's row band — from 8 points above the
+    row to ``INLINE_TAX_ROW_SPAN`` points below it (the real page prints the
+    label and the tax ID side by side on the same row) — and above any seller
+    label count, so a seller tax ID, an earlier one or a footer note is never
+    taken for the buyer's. A tax ID repeated verbatim on the band is still
+    one candidate; two different IDs return "" instead of guessing.
+    """
+    seller_lines = find_lines(lines, r"销售方(?:名称|信息)")
+    seller_y = min((line.y0 for line in seller_lines), default=float("inf"))
+    found: list[str] = []
+    for line, matches in _tax_id_groups(lines):
+        if line is not label and not (
+            label.y0 - 8 <= line.y0 <= label.y0 + INLINE_TAX_ROW_SPAN
+        ):
+            continue
+        if line.y0 >= seller_y:
+            continue
+        found.extend(tax_id for _start, _end, tax_id in matches)
+    distinct = set(found)
+    return found[0] if len(distinct) == 1 else ""
+
+
 def _extract_parties(
     lines: Sequence[TextLine], invoice_type: InvoiceType, page_width: float
 ) -> tuple[dict[str, str], dict[str, str], list[str]]:
@@ -339,11 +372,32 @@ def _extract_parties(
 
     if invoice_type is InvoiceType.TRAIN:
         buyer_name = ""
+        buyer_inline = False
+        inline_tax_id = ""
         label = find_lines(lines, r"购买方名称")
         if label:
             value = nearest_right(label[0], names)
             if value is not None:
                 buyer_name = value.text
+            else:
+                # Newer railway e-tickets print the label and the company on
+                # one line ("购买方名称:…"); there is no separate value column.
+                # Stop at the next known label in case the page merged both
+                # labels into one line, and cap the captured length.
+                inline = re.search(
+                    r"购买方名称\s*[:：]\s*(.{1,120}?)"
+                    r"(?=\s*(?:统一社会信用代码|纳税人识别号|销售方名称|销售方信息|$))",
+                    label[0].text,
+                )
+                if inline:
+                    buyer_name = _clean_name(inline.group(1))
+                    buyer_inline = bool(buyer_name)
+            # Drop control and zero-width characters a PDF text layer can
+            # smuggle into either the column value or the inline capture.
+            buyer_name = buyer_name.translate(_INVISIBLE_CHARS).strip()
+            buyer_inline = buyer_inline and bool(buyer_name)
+            if buyer_inline:
+                inline_tax_id = _buyer_tax_id_below(lines, label[0])
 
     pairs: list[tuple[TextLine, str, TextLine]] = []
     used_names: set[int] = set()
@@ -421,14 +475,21 @@ def _extract_parties(
             values["buyer_name"] = buyer_name
         if pairs:
             values["buyer_tax_id"] = pairs[0][1]
+        elif inline_tax_id:
+            values["buyer_tax_id"] = inline_tax_id
         if len(pairs) > 1:
             values["seller_name"] = pairs[1][2].text
             values["seller_tax_id"] = pairs[1][1]
         else:
             values["seller_name"] = "中国铁路"
-        confidence["buyer_name"] = (
-            _confidence(Confidence.HIGH) if buyer_name else _confidence(Confidence.LOW)
-        )
+        if buyer_inline:
+            # The inline fallback matches free text; keep it below the
+            # anchored column layout so the lower confidence stays visible.
+            confidence["buyer_name"] = _confidence(Confidence.MEDIUM)
+        elif buyer_name:
+            confidence["buyer_name"] = _confidence(Confidence.HIGH)
+        else:
+            confidence["buyer_name"] = _confidence(Confidence.LOW)
         confidence["seller_name"] = _confidence(Confidence.MEDIUM)
         return values, confidence, warnings
 
